@@ -39,7 +39,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.0'
+APP_VERSION = '1.3.1'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -830,6 +830,10 @@ def gui(target_user, backup_session=None):
 
             def work():
                 try:
+                    on_disk = release_updates.installed_version(HERE / 'gia_gui.py')
+                    if release_updates.version_key(on_disk) > release_updates.version_key(APP_VERSION):
+                        self.post_event(('app-update-installed', automatic, on_disk))
+                        return
                     release = release_updates.latest(APP_VERSION)
                 except (OSError, ValueError, RuntimeError) as error:
                     self.post_event(('app-update-result', automatic, None, str(error)))
@@ -878,6 +882,19 @@ def gui(target_user, backup_session=None):
                 self.root.after_idle(self.root.destroy)
 
             self.execute('Обновление программы…', lambda: self.stream('app', 'app-update', release.version), done, True)
+
+        def show_installed_update(self, automatic, version):
+            self.update_check_running = False
+            if self.closing.is_set():
+                return
+            text = f'Версия {version} уже установлена. Откройте программу заново.'
+            self.update_feedback.set(text)
+            self.append(text)
+            dialog = self.about_dialog
+            if dialog and dialog.winfo_exists():
+                self.update_check_button.configure(state='normal')
+            if automatic:
+                messagebox.showinfo('Обновление', text, parent=self.root)
 
         def highlight_section(self, _event=None):
             for section, button in self.nav_buttons.items():
@@ -1627,6 +1644,9 @@ def gui(target_user, backup_session=None):
                     continue
                 if kind == 'app-update-result':
                     self.show_update_result(*values)
+                    continue
+                if kind == 'app-update-installed':
+                    self.show_installed_update(*values)
                     continue
                 if kind == 'license-state':
                     self.show_license_state(values[0])
