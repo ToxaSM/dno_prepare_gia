@@ -39,7 +39,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.1'
+APP_VERSION = '1.3.2'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -623,7 +623,7 @@ def gui(target_user, backup_session=None):
             self.startup_update_checked = False
             self.license_startup_checked = False
             self.license_window = None
-            self.license_state = {'installed': cryptopro_license.installed(), 'active': False, 'pending': False}
+            self.license_state = {'installed': cryptopro_license.installed(), 'active': None, 'pending': False}
             self.update_check_running = False
             self.about_dialog = None
             self.update_feedback = tk.StringVar(root)
@@ -704,7 +704,6 @@ def gui(target_user, backup_session=None):
                 self.nav_icons[str(page)] = icon
             self.crypto_activation = ttk.Button(navigation, command=self.show_license)
             self.update_license_menu()
-            self.crypto_activation.pack(fill='x', pady=(2, 4))
             self.tabs.bind('<<NotebookTabChanged>>', self.highlight_section)
             self.highlight_section()
             self.status = tk.StringVar(value='Готово к работе')
@@ -792,6 +791,8 @@ def gui(target_user, backup_session=None):
         def show_license_state(self, state):
             self.license_state = state
             self.update_license_menu()
+            text, style = self.license_readiness()
+            self.crypto_readiness.configure(text=text, style=style)
             if not self.license_startup_checked:
                 self.license_startup_checked = True
                 if not state['active'] and not state['pending'] and not self.closing.is_set():
@@ -799,8 +800,22 @@ def gui(target_user, backup_session=None):
 
         def update_license_menu(self):
             installed = self.license_state['installed']
+            if installed and self.license_state['active'] is not False:
+                self.crypto_activation.pack_forget()
+                return
             self.crypto_activation.configure(text='Активация КриптоПро' if installed else 'Лицензия КриптоПро',
                                              style='Danger.TButton' if installed else 'Nav.TButton')
+            self.crypto_activation.pack(fill='x', pady=(2, 4))
+
+        def license_readiness(self):
+            if not self.license_state['installed']:
+                return 'КриптоПро CSP — не установлен', 'CardBad.TLabel'
+            active = self.license_state['active']
+            if active is None:
+                return 'КриптоПро CSP — проверка активации…', 'CardMuted.TLabel'
+            if active:
+                return '✓ КриптоПро CSP — активирован', 'CardGood.TLabel'
+            return '✗ КриптоПро CSP — не активирован', 'CardBad.TLabel'
 
         def show_about(self):
             if self.about_dialog is not None and self.about_dialog.winfo_exists():
@@ -1060,23 +1075,26 @@ def gui(target_user, backup_session=None):
                     labels.append(widget)
                 ttk.Frame(readiness, height=1, style='Divider.TFrame').grid(
                     row=row + 1, column=0, columnspan=3, sticky='ew')
+            license_text, license_style = self.license_readiness()
+            self.crypto_readiness = ttk.Label(readiness, text=license_text, style=license_style, wraplength=305)
+            self.crypto_readiness.grid(row=10, column=0, columnspan=3, sticky='w', pady=(9, 0))
             self.environment_last_check = ttk.Label(readiness, style='CardMuted.TLabel', wraplength=305)
-            self.environment_last_check.grid(row=10, column=0, columnspan=3, sticky='w', pady=(9, 0))
+            self.environment_last_check.grid(row=11, column=0, columnspan=3, sticky='w', pady=(4, 0))
             self.environment_reminder = ttk.Label(readiness, style='CardWarn.TLabel', wraplength=305,
                                                   text='Среды проверялись больше месяца назад. Рекомендуется проверить их ещё раз.')
-            self.environment_reminder.grid(row=11, column=0, columnspan=3, sticky='w', pady=(4, 0))
+            self.environment_reminder.grid(row=12, column=0, columnspan=3, sticky='w', pady=(4, 0))
             self.environment_reminder.grid_remove()
             self.readiness_remaining = ttk.Label(readiness, style='CardWarn.TLabel', wraplength=305)
-            self.readiness_remaining.grid(row=12, column=0, columnspan=3, sticky='w', pady=(4, 0))
+            self.readiness_remaining.grid(row=13, column=0, columnspan=3, sticky='w', pady=(4, 0))
             self.readiness_remaining.grid_remove()
             controls = ttk.Frame(readiness, style='Panel.TFrame')
-            controls.grid(row=14, column=0, columnspan=3, sticky='ew', pady=(7, 0))
+            controls.grid(row=15, column=0, columnspan=3, sticky='ew', pady=(7, 0))
             ttk.Button(controls, text='Подробности', command=self.show_check_details).pack(side='left')
             self.check_again = ttk.Button(controls, text='Перепроверить', command=self.check_readiness)
             self.check_again.pack(side='right')
             self.check_programming = ttk.Button(readiness, text='Проверить среды программирования',
                                                 command=self.open_environment_checks, style='Action.TButton')
-            self.check_programming.grid(row=13, column=0, columnspan=3, sticky='w', pady=(9, 0))
+            self.check_programming.grid(row=14, column=0, columnspan=3, sticky='w', pady=(9, 0))
 
             layout = None
 
@@ -2046,7 +2064,7 @@ def gui(target_user, backup_session=None):
             self.update_environment_history_label()
 
         def show_check_details(self):
-            lines = []
+            lines = [self.license_readiness()[0], '']
             for key, title in (('internet', 'Интернет'), ('repos', 'Репозитории МОС'), ('time', 'Время'), ('scanner', 'Сканеры')):
                 lines.extend((title, self.check_results.get(key, (None, 'Проверка не завершена.'))[1], ''))
             for exam, checks in self.readiness_results().items():
