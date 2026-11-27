@@ -30,6 +30,7 @@ class Release:
     archive_url: str
     digest: str
     size: int
+    filename: str = ARCHIVE
 
 
 def version_key(value):
@@ -51,6 +52,12 @@ def open_url(url, accept):
     return build_opener(ReleaseRedirect()).open(request, timeout=8)
 
 
+def rpm_installation():
+    rpm = shutil.which('rpm')
+    return bool(rpm and subprocess.run([rpm, '-q', 'dno-gia'], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, check=False).returncode == 0)
+
+
 def latest(current):
     try:
         with open_url(RELEASE_API, 'application/vnd.github+json') as response:
@@ -67,14 +74,16 @@ def latest(current):
     version = tag[1:]
     if version_key(version) <= version_key(current):
         return None
-    url = f'{REPOSITORY_URL}/releases/download/{tag}/{ARCHIVE}'
+    rpm_name = f'dno-gia-{version}-1.x86_64.rpm'
+    filename = rpm_name if rpm_installation() else ARCHIVE
+    url = f'{REPOSITORY_URL}/releases/download/{tag}/{filename}'
     for asset in release.get('assets', []):
         digest = asset.get('digest') or ''
         size = asset.get('size')
-        if (asset.get('name') == ARCHIVE and asset.get('state') == 'uploaded'
+        if (asset.get('name') == filename and asset.get('state') == 'uploaded'
                 and asset.get('browser_download_url') == url and re.fullmatch(r'sha256:[0-9a-f]{64}', digest)
                 and type(size) is int and 0 < size <= MAX_ARCHIVE):
-            return Release(version, url, digest[7:], size)
+            return Release(version, url, digest[7:], size, filename)
     raise RuntimeError('У новой версии отсутствует установочный архив с контрольной суммой GitHub.')
 
 
@@ -115,12 +124,19 @@ def install(current, expected):
         raise RuntimeError('Версия релиза изменилась. Повторите проверку обновлений.')
     with tempfile.TemporaryDirectory(prefix='dno-gia-update-', dir='/var/tmp') as directory:
         work = Path(directory)
-        archive = work / ARCHIVE
+        archive = work / release.filename
         source = work / 'source'
         source.mkdir()
         try:
             print(f'Загрузка версии {release.version}…', flush=True)
             download(release, archive)
+            if release.filename.endswith('.rpm'):
+                package = subprocess.check_output(
+                    ['/usr/bin/rpm', '-qp', '--qf', '%{NAME} %{VERSION} %{ARCH}', str(archive)], text=True).strip()
+                if package != f'dno-gia {release.version} x86_64':
+                    raise RuntimeError('Имя, архитектура или версия RPM не совпадают с релизом.')
+                print('RPM проверен. Установка программы…', flush=True)
+                return subprocess.run(['/usr/bin/dnf', '-y', 'install', str(archive)], cwd='/', check=False).returncode
             unpack(archive, source)
         except (URLError, TimeoutError, BadZipFile) as error:
             raise RuntimeError('Не удалось скачать или распаковать обновление.') from error

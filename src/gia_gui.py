@@ -23,6 +23,7 @@ import threading
 import webbrowser
 
 import btrfs_backups
+import cryptopro_license
 import printers
 import scanner
 import exam_software
@@ -34,10 +35,11 @@ from user_backups import UserBackups
 
 
 HERE = Path(__file__).resolve().parent
+ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.3.0'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -342,6 +344,18 @@ def serve_backup_session():
                 result = json.loads(printers.discovery_json(privileged=True))
             elif request == {'action': 'host-state'}:
                 result = setup_actions.host_state()
+            elif request == {'action': 'cryptopro-status'}:
+                result = cryptopro_license.status()
+            elif request.get('action') in ('cryptopro-save', 'cryptopro-activate'):
+                with printers.locked():
+                    serial = request.get('serial')
+                    if not isinstance(serial, str):
+                        raise ValueError('Введите серийный номер КриптоПро CSP.')
+                    if request['action'] == 'cryptopro-activate':
+                        cryptopro_license.activate(serial)
+                    else:
+                        cryptopro_license.save(serial)
+                result = cryptopro_license.status()
             elif request == {'action': 'kernel-versions'}:
                 result = setup_actions.kernel_versions()
             elif request == {'action': 'reboot'}:
@@ -586,6 +600,8 @@ def gui(target_user, backup_session=None):
         theme.configure('TNotebook.Tab', background=c['nav'], foreground=c['muted'], padding=(11, 7))
         theme.map('TNotebook.Tab', background=[('selected', c['panel'])], foreground=[('selected', c['text'])])
 
+    import license_dialog
+
     class App:
         def __init__(self, root):
             self.root = root
@@ -605,6 +621,9 @@ def gui(target_user, backup_session=None):
             self.checking = False
             self.check_pending = False
             self.startup_update_checked = False
+            self.license_startup_checked = False
+            self.license_window = None
+            self.license_state = {'installed': cryptopro_license.installed(), 'active': False, 'pending': False}
             self.update_check_running = False
             self.about_dialog = None
             self.update_feedback = tk.StringVar(root)
@@ -647,9 +666,12 @@ def gui(target_user, backup_session=None):
             root.minsize(min(640, width - 24), min(445, height - 80))
             root.protocol('WM_DELETE_WINDOW', self.close)
             configure_theme(root)
-            self.app_icon = tk.PhotoImage(master=root, file=str(HERE / 'dno-gia.png'))
-            self.header_icon = tk.PhotoImage(master=root, file=str(HERE / 'dno-gia-header.png'))
+            self.app_icon = tk.PhotoImage(master=root, file=str(ASSETS / 'dno-gia.png'))
+            self.header_icon = tk.PhotoImage(master=root, file=str(ASSETS / 'dno-gia-header.png'))
             root.iconphoto(True, self.app_icon, self.header_icon)
+            self.license_drop = license_dialog.enable_drop(root)
+            if self.license_drop:
+                license_dialog.target(root, self.drop_license)
 
             footer = ttk.Frame(root, padding=(12, 7), style='Footer.TFrame')
             footer.pack(side='bottom', fill='x')
@@ -680,6 +702,9 @@ def gui(target_user, backup_session=None):
                 button.pack(fill='x', pady=(0, 4))
                 self.nav_buttons[str(page)] = button
                 self.nav_icons[str(page)] = icon
+            self.crypto_activation = ttk.Button(navigation, command=self.show_license)
+            self.update_license_menu()
+            self.crypto_activation.pack(fill='x', pady=(2, 4))
             self.tabs.bind('<<NotebookTabChanged>>', self.highlight_section)
             self.highlight_section()
             self.status = tk.StringVar(value='Готово к работе')
@@ -731,6 +756,51 @@ def gui(target_user, backup_session=None):
             root.bind('<Destroy>', self.close_events, add='+')
             root.after_idle(self.refresh)
             root.after_idle(self.check_readiness)
+
+        def show_license(self):
+            if self.license_window and self.license_window.winfo_exists():
+                self.license_window.lift()
+                return self.license_window
+            installed = self.license_state['installed']
+            self.license_window = license_dialog.LicenseDialog(
+                self.root, installed, self.license_state['active'], self.license_drop,
+                lambda serial: self.submit_license(serial, installed))
+            return self.license_window
+
+        def drop_license(self, path):
+            return self.show_license().load_file(path)
+
+        def submit_license(self, serial, installed):
+            if not backup_session:
+                messagebox.showerror('КриптоПро', 'Сеанс администратора недоступен.', parent=self.license_window)
+                return
+            action = 'cryptopro-activate' if installed else 'cryptopro-save'
+
+            def done(state):
+                self.show_license_state(state)
+                if self.license_window and self.license_window.winfo_exists():
+                    self.license_window.destroy()
+                text = ('Лицензия КриптоПро CSP проверена и активирована.' if installed
+                        else 'Ключ КриптоПро сохранён. Он будет проверен при установке CSP.')
+                self.status.set(text)
+                self.append(text)
+                messagebox.showinfo('КриптоПро', text, parent=self.root)
+
+            self.execute('Проверка лицензии КриптоПро…' if installed else 'Сохранение ключа КриптоПро…',
+                         lambda: backup_session.request({'action': action, 'serial': serial}), done)
+
+        def show_license_state(self, state):
+            self.license_state = state
+            self.update_license_menu()
+            if not self.license_startup_checked:
+                self.license_startup_checked = True
+                if not state['active'] and not state['pending'] and not self.closing.is_set():
+                    self.show_license()
+
+        def update_license_menu(self):
+            installed = self.license_state['installed']
+            self.crypto_activation.configure(text='Активация КриптоПро' if installed else 'Лицензия КриптоПро',
+                                             style='Danger.TButton' if installed else 'Nav.TButton')
 
         def show_about(self):
             if self.about_dialog is not None and self.about_dialog.winfo_exists():
@@ -1558,6 +1628,9 @@ def gui(target_user, backup_session=None):
                 if kind == 'app-update-result':
                     self.show_update_result(*values)
                     continue
+                if kind == 'license-state':
+                    self.show_license_state(values[0])
+                    continue
                 if kind == 'scanner-done':
                     self.scanner_process = None
                     self.update_buttons()
@@ -1602,6 +1675,11 @@ def gui(target_user, backup_session=None):
                     self.post_event(('check-host', host))
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
                     self.post_event(('log', f'Настройки компьютера: {error}'))
+                if backup_session:
+                    try:
+                        self.post_event(('license-state', backup_session.request({'action': 'cryptopro-status'})))
+                    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                        self.post_event(('log', f'Статус лицензии КриптоПро: {error}'))
                 try:
                     check('time', setup_actions.time_synchronized)
                     check('internet', diagnostics.internet)

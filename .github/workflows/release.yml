@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
     paths:
-      - gia_gui.py
+      - src/gia_gui.py
+      - packaging/**
+      - tools/**
       - .github/workflows/release.yml
   workflow_dispatch:
 
@@ -28,18 +30,26 @@ jobs:
           git init -q
           git fetch --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Проверить и опубликовать архив
+      - name: Собрать и опубликовать RPM и ZIP
         shell: bash
         run: |
-          version=$(sed -nE "s/^APP_VERSION = '([0-9]+\.[0-9]+\.[0-9]+)'$/\1/p" gia_gui.py)
+          version=$(sed -nE "s/^APP_VERSION = '([0-9]+\.[0-9]+\.[0-9]+)'$/\1/p" src/gia_gui.py)
           test -n "$version"
           tag="v$version"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             exit 0
           fi
-          bash -n install_mos12.sh
-          bash -n DNO_Prepare_GIA_2026_9.sh
-          python3 .github/scripts/package_gia.py --source . --output GIA-MOS12-GUI.zip
-          gh release create "$tag" GIA-MOS12-GUI.zip --repo "$GITHUB_REPOSITORY" \
+          sudo apt-get update -qq
+          sudo apt-get install -y rpm
+          bash -n packaging/install_mos12.sh
+          bash -n src/DNO_Prepare_GIA_2026_9.sh
+          python3 tools/package_gia.py
+          install -Dm644 packaging/dno-gia.rpmlintrc dist/rpmbuild/SOURCES/dno-gia.rpmlintrc
+          rpmbuild -bb packaging/dno-gia.spec --define "app_version $version" \
+            --define "runtime $PWD/dist/runtime" --define "_topdir $PWD/dist/rpmbuild"
+          package="dist/dno-gia-$version-1.x86_64.rpm"
+          cp dist/rpmbuild/RPMS/x86_64/dno-gia-*.rpm "$package"
+          test "$(rpm -qp --qf '%{NAME} %{VERSION} %{ARCH}' "$package")" = "dno-gia $version x86_64"
+          gh release create "$tag" dist/GIA-MOS12-GUI.zip "$package" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Подготовка ПК к ГИА 2027 · $version" \
             --notes-file RELEASE_NOTES.md

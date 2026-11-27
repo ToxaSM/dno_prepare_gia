@@ -558,7 +558,8 @@ cryptopro_installed() {
 install_cryptopro() {
     if cryptopro_installed; then
         echo 'КриптоПРО CSP уже установлен.'
-        return 0
+        apply_cryptopro_license
+        return $?
     fi
     local package
     local -a vendor_rpms=(/root/dno-gia-cryptopro/*.rpm)
@@ -577,6 +578,15 @@ install_cryptopro() {
         return 1
     fi
     echo 'КриптоПРО CSP установлен, пакет и утилиты проверены.'
+    apply_cryptopro_license
+}
+
+apply_cryptopro_license() {
+    local helper
+    helper="$(dirname -- "${BASH_SOURCE[0]}")/cryptopro_license.py"
+    if [[ -f $helper ]]; then
+        /usr/bin/python3 -Es "$helper" --apply-pending
+    fi
 }
 
 install_gia_packages() {

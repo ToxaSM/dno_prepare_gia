@@ -1,0 +1,2 @@
+# Keep compatibility with installed ZIP launchers and the Polkit helper.
+addFilter(r"dir-or-file-in-opt.* /opt/dno-gia(?:/|$)")
