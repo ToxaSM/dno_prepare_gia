@@ -1,0 +1,45 @@
+name: Сборка релиза МОС12
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - gia_gui.py
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mos12-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Получить исходники сборки
+        shell: bash
+        run: |
+          git init -q
+          git fetch --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Проверить и опубликовать архив
+        shell: bash
+        run: |
+          version=$(sed -nE "s/^APP_VERSION = '([0-9]+\.[0-9]+\.[0-9]+)'$/\1/p" gia_gui.py)
+          test -n "$version"
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
+          bash -n install_mos12.sh
+          bash -n DNO_Prepare_GIA_2026_9.sh
+          python3 .github/scripts/package_gia.py --source . --output GIA-MOS12-GUI.zip
+          gh release create "$tag" GIA-MOS12-GUI.zip --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Подготовка ПК к ГИА 2027 · $version" \
+            --notes-file RELEASE_NOTES.md

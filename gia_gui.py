@@ -1,0 +1,2509 @@
+#!/usr/bin/env python3
+"""Local graphical launcher for GIA preparation on MOS Desktop."""
+
+from configparser import Error as ConfigError, RawConfigParser
+from dataclasses import asdict
+from datetime import datetime
+from getpass import getuser
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import argparse
+import json
+import os
+import pwd
+import queue
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import webbrowser
+
+import btrfs_backups
+import printers
+import scanner
+import exam_software
+import startup_diagnostics as diagnostics
+import ide_checks
+import release_updates
+import setup_actions
+from user_backups import UserBackups
+
+
+HERE = Path(__file__).resolve().parent
+CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
+SYSTEM_INSTALL = Path('/opt/dno-gia')
+APP_NAME = 'Подготовка ПК к ГИА 2027'
+APP_VERSION = '1.2.0'
+APP_AUTHOR = 'DNO IT'
+LIGHT_COLORS = {
+    'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
+    'text': '#17263a', 'muted': '#53667d', 'disabled': '#627184', 'accent': '#245da0',
+    'selected': '#dfedfc', 'accent_text': '#174981', 'hover': '#eaf2fa', 'green': '#08734d',
+    'green_hover': '#075d40', 'good': '#13633f', 'good_fill': '#e0f3e9', 'good_selected': '#bce3d2',
+    'bad': '#9b3041', 'bad_fill': '#fbe6eb', 'bad_selected': '#f7cbd4',
+    'warning': '#774d12', 'warning_fill': '#faefd8', 'warning_selected': '#f4dda9',
+}
+DARK_COLORS = {
+    'bg': '#111923', 'nav': '#16212d', 'panel': '#1b2735', 'field': '#15202c', 'border': '#314255',
+    'text': '#eef5fc', 'muted': '#afbed0', 'disabled': '#93a3b7', 'accent': '#80bbf5',
+    'selected': '#263f59', 'accent_text': '#b9dbff', 'hover': '#223347', 'green': '#206f53',
+    'green_hover': '#2a7f61', 'good': '#a8e7c5', 'good_fill': '#203e35', 'good_selected': '#305b49',
+    'bad': '#ffc0cc', 'bad_fill': '#492c3a', 'bad_selected': '#653747',
+    'warning': '#f8d694', 'warning_fill': '#483b29', 'warning_selected': '#634d30',
+}
+PREPARATION_GROUPS = (
+    ('Основные', (
+        ('machine-id', 'Переименовать ПК и сменить machine-id'),
+        ('exam-user', 'Создать и настроить учётную запись Examen'),
+        ('system-update', 'Обновить систему'),
+        ('sync-time', 'Синхронизировать время'),
+        ('power-saving', 'Отключить все режимы энергосбережения'),
+        ('automount', 'Включить автомонтирование флешек'),
+        ('desktop-backup', 'Очистить рабочий стол с резервной копией'),
+        ('gia-configs', 'Очистить старые конфигурации ГИА с резервной копией'),
+        ('disable-updates', 'Отключить апплет обновлений'),
+        ('disable-mos-identify', 'Отключить апплет идентификации'),
+        ('disable-mos-appstore', 'Отключить магазин приложений МОС'),
+        ('disable-sounds', 'Отключить системные звуки'),
+        ('network-disable', 'Отключить сеть и запретить изменение настроек'),
+    )),
+    ('Подготовка к ГИА', (
+        ('station-gia9', 'Установить станции ГИА-9'),
+        ('station-gia11', 'Установить станции ГИА-11'),
+        ('software-gia9', 'Установить ПО для ГИА-9'),
+        ('software-gia11', 'Установить ПО для ГИА-11'),
+        ('cryptopro', 'Установить КриптоПРО'),
+        ('shortcuts-stations', 'Создать ярлыки станций ГИА'),
+        ('shortcuts-ides', 'Создать ярлыки сред программирования'),
+    )),
+    ('Прочее', (
+        ('usb-repair', 'Установить программу для восстановления флешек (mos-usb-repair)'),
+        ('webcam-recorder', 'Установить программу для записи с веб-камеры (Kamoso)'),
+        ('shortcuts-extra', 'Создать ярлыки дополнительного ПО'),
+        ('refind', 'Выбрать МОС12 в rEFInd для запуска по умолчанию'),
+        ('google-key', 'Обновить ключи Google Chrome'),
+    )),
+)
+CONDITIONAL_ACTIONS = {'refind': 'refind', 'google-key': 'chrome'}
+PREPARATION_ACTIONS = dict(action for _, actions in PREPARATION_GROUPS for action in actions)
+SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
+PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
+MIN_EXAM_KERNEL = (6, 12)
+STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
+                        'app-update'}
+
+
+def read_manual_profile(path):
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if (not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('actions'), list)
+            or not all(isinstance(action, str) for action in data['actions'])):
+        raise ValueError('Файл не соответствует формату профиля ручной настройки.')
+    return set(data['actions'])
+
+
+def write_manual_profile(path, actions):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.gia-profile-', delete=False, mode='w',
+                                         encoding='utf-8') as output:
+            temporary = Path(output.name)
+            json.dump({'version': 1, 'actions': list(actions)}, output, ensure_ascii=False, indent=2)
+            output.write('\n')
+        temporary.replace(path)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+
+
+def preparation_user(target):
+    if target is not None and not isinstance(target, str):
+        raise ValueError('Имя пользователя должно быть строкой.')
+    target = target or os.environ.get('SUDO_USER')
+    if not target and os.environ.get('PKEXEC_UID', '').isdigit():
+        target = pwd.getpwuid(int(os.environ['PKEXEC_UID'])).pw_name
+    return None if target == 'root' else target
+
+
+def run_preparation(request):
+    selected = request.get('steps')
+    if not isinstance(selected, list) or not selected or any(not isinstance(step, str) or step not in PREPARATION_ACTIONS
+                                                            for step in selected):
+        raise ValueError('Выберите действия подготовки к ГИА.')
+    target = preparation_user(request.get('user'))
+    plan = [(step, title) for step, title in PREPARATION_ACTIONS.items() if step in selected]
+    plan.sort(key=lambda item: (item[0] == 'network-disable', item[0] != 'exam-user'))
+    total = len(plan) + 1
+    defer_network = request.get('defer_network') is True and plan[-1][0] == 'network-disable'
+    if defer_network:
+        plan.pop()
+    stop_input = sys.stdin.fileno() if request.get('allow_stop') is True else None
+
+    def report(completed, task):
+        print(PREPARATION_PROGRESS + json.dumps([completed, total, task], ensure_ascii=False), flush=True)
+
+    report(0, 'Создание резервной копии Btrfs (/ и /home)')
+    print('Создание резервной копии Btrfs (/ и /home)…', flush=True)
+    try:
+        copy_id = btrfs_backups.create_before_preparation()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f'Подготовка остановлена до первого действия. Не удалось создать резервную копию: {error}', flush=True)
+        return 1
+    print(f'Создана резервная копия {copy_id}.', flush=True)
+    errors = []
+    warnings = []
+    step_count = total - 1
+    for index, (step, title) in enumerate(plan, start=1):
+        if stop_input is not None and select.select([stop_input], [], [], 0)[0]:
+            command = os.read(stop_input, 1024)
+            if command == b'STOP\n':
+                report(index, '')
+                print('Подготовка остановлена по запросу пользователя. Оставшиеся действия пропущены.', flush=True)
+                return 130
+            if not command:
+                stop_input = None
+        report(index, title)
+        print(f'[{index}/{step_count}] {title}', flush=True)
+        try:
+            if step == 'exam-user':
+                setup_actions.prepare_exam_user()
+                target = setup_actions.EXAM_USER
+                status = 0
+            elif step in SOFTWARE_ACTIONS:
+                status = exam_software.run(SOFTWARE_ACTIONS[step], apply=True)
+            elif step in setup_actions.SETTINGS:
+                setup_actions.change_setting(step, user=target)
+                status = 0
+            elif step == 'network-disable':
+                setup_actions.restrict_network(user=target)
+                status = 0
+            elif step == 'sync-time':
+                status = setup_actions.synchronize_time()
+            elif step == 'refind':
+                setup_actions.configure_refind()
+                status = 0
+            else:
+                user_args = ['--user', target] if target else []
+                status = subprocess.run(['/bin/bash', str(CORE), '--step', step, *user_args],
+                                        stdin=subprocess.DEVNULL).returncode
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f'Ошибка: {error}', flush=True)
+            status = 1
+        if step == 'exam-user' and status:
+            print('Подготовка остановлена. Настройки для другого пользователя не применялись.', flush=True)
+            return 3
+        if status == 2 or (step == 'sync-time' and status == setup_actions.TIME_OFFLINE):
+            warnings.append(title)
+        elif status:
+            errors.append(title)
+    if defer_network:
+        report(total - 1, '')
+        print('Ограничения сети будут применены после проверки готовности.', flush=True)
+    else:
+        report(total, '')
+    if warnings:
+        print('Выполнено с предупреждениями: ' + ', '.join(warnings), flush=True)
+    if errors:
+        print('Требуют повторного запуска: ' + ', '.join(errors), flush=True)
+        return 1
+    return 2 if warnings else 0
+
+
+def administrative(action, payload):
+    if os.geteuid() != 0:
+        raise RuntimeError('Для этой операции требуются права администратора.')
+    if action == 'launch-check':
+        return 0
+    if action == 'discover':
+        print(printers.discovery_json(privileged=True))
+    elif action == 'install':
+        request = json.loads(payload)
+        printers.install(printers.Device(**request['device']), request['default'] is True)
+    elif action == 'reboot':
+        with printers.locked():
+            printers.checked('systemctl', 'reboot')
+    elif action in {'software-plan', 'software-install'}:
+        return exam_software.run(payload, apply=action == 'software-install')
+    elif action == 'backups':
+        print(json.dumps(btrfs_backups.execute(json.loads(payload)), ensure_ascii=False))
+    elif action == 'backup-session':
+        return serve_backup_session()
+    elif action == 'network-restore':
+        setup_actions.restore_network()
+    elif action == 'network-final':
+        setup_actions.restrict_network(user=preparation_user(json.loads(payload).get('user')))
+    elif action == 'sync-clock':
+        return setup_actions.synchronize_time()
+    elif action == 'kernel-install':
+        return setup_actions.install_kernel(payload)
+    elif action == 'prepare':
+        return run_preparation(json.loads(payload))
+    elif action == 'app-update':
+        with printers.locked():
+            return release_updates.install(APP_VERSION, payload)
+    return 0
+
+
+def admin_command(kind, *args):
+    if kind == 'core':
+        direct = ['/bin/bash', str(CORE), *args]
+    else:
+        direct = ['/usr/bin/python3', '-Es', str(HERE / 'gia_gui.py'), '--admin', *args]
+    if os.geteuid() == 0:
+        return direct, os.environ.copy()
+    if HERE == SYSTEM_INSTALL and (HERE / 'gia-admin').is_file() and shutil.which('pkexec'):
+        return ['/usr/bin/pkexec', str(HERE / 'gia-admin'), kind, *args], os.environ.copy()
+    env = dict(os.environ, SUDO_ASKPASS=str(HERE / 'gia_askpass.sh'))
+    return ['/usr/bin/sudo', '-A', '--', *direct], env
+
+
+def send_preparation_stop(process):
+    try:
+        process.stdin.write('STOP\n')
+        process.stdin.flush()
+    except (BrokenPipeError, ValueError):
+        pass
+
+
+def stream_admin_process(args, env, preparation, on_line, on_start):
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE if preparation else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                          errors='replace') as process:
+        if preparation:
+            on_start(lambda: send_preparation_stop(process))
+        for line in process.stdout:
+            on_line(line)
+        return process.wait()
+
+
+def serve_backup_session():
+    requests = queue.Queue()
+
+    def receive():
+        stop = None
+        for line in sys.stdin:
+            if line == 'STOP\n':
+                if stop is not None:
+                    stop.set()
+                continue
+            stop = threading.Event()
+            requests.put((line, stop))
+        if stop is not None:
+            stop.set()
+        requests.put((None, None))
+
+    def reply(response):
+        print(json.dumps(response, ensure_ascii=True), flush=True)
+
+    def stream(request, stop):
+        action = request['operation']
+        if not isinstance(action, str) or action not in STREAM_ADMIN_ACTIONS:
+            raise ValueError('Неизвестная административная операция.')
+        payload = request.get('payload', '')
+        if not isinstance(payload, str):
+            raise ValueError('Неверные параметры административной операции.')
+        args, env = admin_command('app', action, payload)
+        watcher = None
+
+        def watch(cancel):
+            nonlocal watcher
+
+            def run():
+                stop.wait()
+                cancel()
+
+            watcher = threading.Thread(target=run, daemon=True)
+            watcher.start()
+
+        try:
+            return stream_admin_process(args, env, action == 'prepare', lambda line: reply({'line': line}), watch)
+        finally:
+            if watcher:
+                stop.set()
+                watcher.join()
+
+    print('GIA_BACKUP_SESSION_1', flush=True)
+    threading.Thread(target=receive, daemon=True).start()
+    while True:
+        line, stop = requests.get()
+        if line is None:
+            break
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError('Неверный формат административного запроса.')
+            if request.get('action') == 'stream':
+                result = stream(request, stop)
+            elif request == {'action': 'discover'}:
+                result = json.loads(printers.discovery_json(privileged=True))
+            elif request == {'action': 'host-state'}:
+                result = setup_actions.host_state()
+            elif request == {'action': 'kernel-versions'}:
+                result = setup_actions.kernel_versions()
+            elif request == {'action': 'reboot'}:
+                with printers.locked():
+                    printers.checked('systemctl', 'reboot')
+                result = 0
+            else:
+                result = btrfs_backups.execute(request)
+            reply({'result': result})
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            reply({'error': str(error)})
+    return 0
+
+
+class BackupSession:
+    def __init__(self):
+        self.process = None
+        self.lock = threading.Lock()
+        self.input_lock = threading.Lock()
+
+    def authorize(self):
+        args, env = admin_command('app', 'backup-session')
+        self.process = subprocess.Popen(args, env=env, text=True, encoding='utf-8', stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE)
+        return self.process.stdout.readline().strip() == 'GIA_BACKUP_SESSION_1'
+
+    def request(self, request):
+        return self.exchange(request)
+
+    def stream(self, operation, payload, on_line, on_start):
+        return self.exchange({'action': 'stream', 'operation': operation, 'payload': payload}, on_line,
+                             on_start if operation == 'prepare' else None)
+
+    def send(self, message):
+        with self.input_lock:
+            try:
+                self.process.stdin.write(message)
+                self.process.stdin.flush()
+            except BrokenPipeError as error:
+                raise RuntimeError('Сеанс администратора завершён. Откройте программу заново.') from error
+
+    def exchange(self, request, on_line=None, on_start=None):
+        with self.lock:
+            self.send(json.dumps(request) + '\n')
+            if on_start:
+                on_start(lambda: self.send('STOP\n'))
+            while True:
+                response = self.process.stdout.readline()
+                if not response:
+                    raise RuntimeError('Сеанс администратора завершён. Откройте программу заново.')
+                parsed = json.loads(response)
+                if 'error' in parsed:
+                    raise RuntimeError(parsed['error'])
+                if on_line and 'line' in parsed:
+                    on_line(parsed['line'])
+                else:
+                    return parsed['result']
+
+    def close(self):
+        if self.process is not None:
+            self.process.stdin.close()
+            self.process.stdout.close()
+            self.process.wait()
+
+
+def desktop_colors():
+    settings = RawConfigParser(strict=False, delimiters=('=',))
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'kdeglobals'
+    try:
+        settings.read(config, encoding='utf-8')
+        rgb = tuple(map(int, settings.get('Colors:Window', 'BackgroundNormal', fallback='').split(',')[:3]))
+    except (OSError, ConfigError, ValueError):
+        return LIGHT_COLORS
+    if len(rgb) == 3 and (299 * rgb[0] + 587 * rgb[1] + 114 * rgb[2]) < 120_000:
+        return DARK_COLORS
+    return LIGHT_COLORS
+
+
+def gui(target_user, backup_session=None):
+    import tkinter as tk
+    from tkinter import filedialog, font, messagebox, ttk
+
+    colors = desktop_colors()
+    environment_colors = {
+        True: ('passed', 'Проверено', colors['good_fill'], colors['good'], colors['good_selected']),
+        False: ('failed', 'Ошибка проверки', colors['bad_fill'], colors['bad'], colors['bad_selected']),
+        ide_checks.NEEDS_FIRST_RUN: ('first-run', 'Нужен первый запуск', colors['warning_fill'], colors['warning'],
+                                    colors['warning_selected']),
+    }
+
+    def make_icons(root):
+        paths = {
+            'home': (((2, 8), (8, 2), (14, 8)), ((4, 7), (4, 14), (12, 14), (12, 7)), ((7, 14), (7, 10), (9, 10), (9, 14))),
+            'manual': (((2, 4), (14, 4)), ((2, 8), (14, 8)), ((2, 12), (14, 12)),
+                       ((5, 2), (5, 6)), ((11, 6), (11, 10)), ((7, 10), (7, 14))),
+            'print': (((4, 6), (4, 2), (12, 2), (12, 6)), ((4, 11), (2, 11), (2, 6), (14, 6), (14, 11), (12, 11)),
+                      ((4, 9), (12, 9), (12, 14), (4, 14), (4, 9))),
+            'backup': (((2, 3), (14, 3), (14, 6), (2, 6), (2, 3)), ((3, 6), (3, 14), (13, 14), (13, 6)), ((6, 9), (10, 9))),
+            'log': (((4, 2), (10, 2), (13, 5), (13, 14), (4, 14), (4, 2)), ((6, 8), (11, 8)), ((6, 11), (11, 11))),
+            'play': (((5, 2), (13, 8), (5, 14), (5, 2)),),
+        }
+        images = {}
+        for name, contours in paths.items():
+            variants = (('white', '#ffffff'),) if name == 'play' else ((False, colors['muted']), (True, colors['accent_text']))
+            for active, tint in variants:
+                image = tk.PhotoImage(master=root, width=17, height=17)
+                for contour in contours:
+                    for (x1, y1), (x2, y2) in zip(contour, contour[1:]):
+                        length = max(abs(x2 - x1), abs(y2 - y1), 1)
+                        for step in range(length + 1):
+                            x = round(x1 + (x2 - x1) * step / length)
+                            y = round(y1 + (y2 - y1) * step / length)
+                            image.put(tint, (x, y))
+                images[name, active] = image
+        return images
+
+    def configure_theme(root):
+        c = colors
+        root.configure(background=c['bg'])
+        root.option_add('*TCombobox*Listbox.background', c['field'])
+        root.option_add('*TCombobox*Listbox.foreground', c['text'])
+        root.option_add('*TCombobox*Listbox.selectBackground', c['selected'])
+        theme = ttk.Style()
+        theme.theme_use('clam')
+        surfaces = []
+
+        def rounded(fill, outline, radius):
+            # Tk tiles the image centre. A broad solid centre avoids per-pixel X11 copies.
+            side = radius * 2 + 38
+            image = tk.PhotoImage(master=root, width=side, height=side)
+            for y in range(side):
+                pixels = []
+                start = None
+                for x in range(side):
+                    dx = max(radius - x, x - side + radius + 1, 0)
+                    dy = max(radius - y, y - side + radius + 1, 0)
+                    if dx * dx + dy * dy <= radius * radius:
+                        edge = x in (0, side - 1) or y in (0, side - 1) or dx * dx + dy * dy > (radius - 1) ** 2
+                        if start is None:
+                            start = x
+                        pixels.append(outline if edge else fill)
+                image.put('{' + ' '.join(pixels) + '}', (start, y))
+            surfaces.append(image)
+            return image
+
+        def surface(style, fill, outline, radius, *states):
+            element = f'Dno.{style}.surface'
+            image = rounded(fill, outline, radius)
+            variants = [(state, rounded(primary, border, radius)) for state, primary, border in states]
+            size = (radius + 1) * 2
+            theme.element_create(element, 'image', image, *variants, border=radius + 1,
+                                 padding=0, width=size, height=size, sticky='nsew')
+            return element
+
+        def button(style, fill, rim, foreground, hover, padding=(12, 7), **options):
+            element = surface(style, fill, rim, 7, ('disabled', c['field'], c['border']),
+                              ('pressed', hover, c['accent']), ('active', hover, rim), ('focus', fill, c['accent']))
+            theme.layout(style, [(element, {'sticky': 'nsew', 'children': [
+                ('Button.padding', {'sticky': 'nsew', 'children': [('Button.label', {'sticky': 'nsew'})]})
+            ]})])
+            theme.configure(style, background=fill, foreground=foreground, padding=padding, **options)
+            theme.map(style, foreground=[('disabled', c['disabled'])])
+
+        theme.configure('.', background=c['bg'], foreground=c['text'], bordercolor=c['border'],
+                        lightcolor=c['border'], darkcolor=c['border'], focuscolor=c['accent'],
+                        font=('sans-serif', 10))
+        theme.configure('TFrame', background=c['bg'])
+        theme.configure('Nav.TFrame', background=c['nav'])
+        theme.configure('Panel.TFrame', background=c['panel'])
+        theme.configure('Divider.TFrame', background=c['border'])
+        card = surface('Card', c['panel'], c['border'], 11)
+        theme.layout('Card.TFrame', [(card, {'sticky': 'nsew'})])
+        theme.configure('Card.TFrame', background=c['panel'])
+        theme.configure('Footer.TFrame', background=c['nav'])
+        theme.configure('Footer.TLabel', background=c['nav'], foreground=c['muted'])
+        theme.configure('TLabel', background=c['bg'], foreground=c['text'])
+        theme.configure('Title.TLabel', font=('sans-serif', 21, 'bold'))
+        theme.configure('NavBrand.TLabel', background=c['nav'], foreground=c['text'], font=('sans-serif', 15, 'bold'))
+        theme.configure('NavCity.TLabel', background=c['nav'], foreground=c['muted'], font=('sans-serif', 9))
+        theme.configure('CompactTitle.TLabel', background=c['bg'], foreground=c['text'], font=('sans-serif', 15, 'bold'))
+        theme.configure('Muted.TLabel', foreground=c['muted'])
+        theme.configure('Card.TLabel', background=c['panel'])
+        theme.configure('CardMuted.TLabel', background=c['panel'], foreground=c['muted'])
+        theme.configure('CardGood.TLabel', background=c['panel'], foreground=c['good'])
+        theme.configure('CardBad.TLabel', background=c['panel'], foreground=c['bad'])
+        theme.configure('CardWarn.TLabel', background=c['panel'], foreground=c['warning'])
+        theme.configure('CardTitle.TLabel', background=c['panel'], font=('sans-serif', 12, 'bold'))
+        for state, fill, ink in (('ReadyGood', 'good_fill', 'good'), ('ReadyBad', 'bad_fill', 'bad'),
+                                 ('ReadyPending', 'warning_fill', 'warning')):
+            style = f'{state}.TLabel'
+            element = surface(state, c[fill], c[fill], 6)
+            theme.layout(style, [(element, {'sticky': 'nsew', 'children': [
+                ('Label.padding', {'sticky': 'nsew', 'children': [('Label.label', {'sticky': 'w'})]})
+            ]})])
+            theme.configure(style, background=c[fill], foreground=c[ink], padding=(6, 3), font=('sans-serif', 9, 'bold'))
+        theme.configure('TCheckbutton', background=c['panel'], foreground=c['text'], indicatorcolor=c['field'])
+        theme.map('TCheckbutton', foreground=[('disabled', c['disabled'])],
+                  indicatorcolor=[('selected', c['accent']), ('disabled', c['field'])], background=[('active', c['panel'])])
+        toggles = {}
+        for name, fill, outline in (('off', c['field'], c['border']), ('on', c['green'], c['green']),
+                                    ('disabled', c['nav'], c['border'])):
+            icon = tk.PhotoImage(master=root, width=15, height=15)
+            icon.put(outline, to=(0, 1, 15, 14))
+            icon.put(outline, to=(1, 0, 14, 15))
+            icon.put(fill, to=(1, 1, 14, 14))
+            if name == 'on':
+                for x, y in ((3, 7), (4, 8), (5, 9), (6, 8), (7, 7), (8, 6), (9, 5), (10, 4)):
+                    icon.put('#ffffff', to=(x, y, x + 1, y + 2))
+            toggles[name] = icon
+        root.check_icons = toggles
+        theme.element_create('GIA.Check.indicator', 'image', toggles['off'], ('disabled', toggles['disabled']),
+                             ('selected', toggles['on']), width=19, sticky='w')
+        theme.layout('TCheckbutton', [('Checkbutton.padding', {'sticky': 'nswe', 'children': [
+            ('GIA.Check.indicator', {'side': 'left', 'sticky': 'w'}),
+            ('Checkbutton.focus', {'side': 'left', 'sticky': 'w', 'children': [('Checkbutton.label', {'sticky': 'nswe'})]})]})])
+        button('TButton', c['panel'], c['border'], c['text'], c['hover'])
+        button('Action.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'], font=('sans-serif', 10, 'bold'))
+        button('Warn.TButton', c['panel'], c['border'], c['text'], c['warning_fill'])
+        button('Danger.TButton', c['bad_fill'], c['bad_fill'], c['bad'], c['hover'])
+        button('Prepare.TButton', c['green'], c['green'], '#ffffff', c['green_hover'], (14, 10), font=('sans-serif', 10, 'bold'))
+        button('Nav.TButton', c['nav'], c['nav'], c['muted'], c['hover'], (8, 8), anchor='w')
+        button('NavActive.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'], (8, 8), anchor='w')
+        root.dno_surfaces = surfaces
+        root.dno_icons = make_icons(root)
+        theme.configure('Treeview', background=c['field'], fieldbackground=c['field'], foreground=c['text'], rowheight=28)
+        theme.configure('Treeview.Heading', background=c['nav'], foreground=c['muted'], relief='flat', padding=(6, 5))
+        theme.map('Treeview', background=[('selected', c['selected'])], foreground=[('selected', c['text'])])
+        theme.map('Treeview.Heading', background=[('active', c['selected'])])
+        theme.configure('TCombobox', fieldbackground=c['field'], background=c['panel'], arrowcolor=c['muted'])
+        theme.map('TCombobox', fieldbackground=[('readonly', c['field'])], foreground=[('readonly', c['text'])])
+        theme.configure('Vertical.TScrollbar', background=c['border'], troughcolor=c['field'], arrowcolor=c['muted'],
+                        gripcount=0, arrowsize=10)
+        theme.map('Vertical.TScrollbar', background=[('active', c['selected']), ('!active', c['border'])])
+        theme.configure('Horizontal.TScrollbar', background=c['border'], troughcolor=c['field'], arrowcolor=c['muted'],
+                        gripcount=0, arrowsize=12)
+        theme.map('Horizontal.TScrollbar', background=[('active', c['selected'])])
+        theme.configure('Horizontal.TProgressbar', background=c['green'], troughcolor=c['field'], thickness=5)
+        theme.configure('Nav.TNotebook', borderwidth=0, padding=0,
+                        lightcolor=c['bg'], darkcolor=c['bg'], bordercolor=c['bg'])
+        theme.layout('Nav.TNotebook.Tab', [])
+        theme.configure('TNotebook', background=c['bg'], borderwidth=0)
+        theme.configure('TNotebook.Tab', background=c['nav'], foreground=c['muted'], padding=(11, 7))
+        theme.map('TNotebook.Tab', background=[('selected', c['panel'])], foreground=[('selected', c['text'])])
+
+    class App:
+        def __init__(self, root):
+            self.root = root
+            self.events = queue.Queue()
+            self.events_lock = threading.Lock()
+            self.busy = False
+            self.preparing = False
+            self.preparation_cancel = None
+            self.preparation_lock = threading.Lock()
+            self.completed_percent = 0
+            self.stop_requested = False
+            self.scanner_process = None
+            self.peripherals_dialog = None
+            self.pending_network = None
+            self.finalizing_network = False
+            self.applying_network = False
+            self.checking = False
+            self.check_pending = False
+            self.startup_update_checked = False
+            self.update_check_running = False
+            self.about_dialog = None
+            self.update_feedback = tk.StringVar(root)
+            self.closing = threading.Event()
+            self.check_results = {}
+            self.environment_results = {}
+            self.environment_updates = {}
+            self.environment_versions = {}
+            self.opened_environments = {}
+            self.testing_environment_names = set()
+            self.available_environments = set()
+            self.testing_environments = False
+            self.environment_cancel = threading.Event()
+            self.environment_dialog = None
+            self.host_flags = {}
+            self.satisfied_packages = None
+            self.devices = []
+            self.backup_rows = []
+            self.backup_status = ''
+            self.backup_problem = ''
+            self.backup_audit = ''
+            self.backups_requested = False
+            self.file_backups = UserBackups()
+            self.file_backup_tables = {}
+            self.log_widgets = []
+            config_home = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+            self.manual_profile_path = config_home / 'dno-gia' / 'manual-selection.json'
+            self.state_dir = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'dno-gia'
+            self.environment_history_path = self.state_dir / 'ide-checks.json'
+            history_error = ''
+            try:
+                self.environment_history = ide_checks.read_history(self.environment_history_path)
+            except (OSError, ValueError) as error:
+                history_error = f'Не удалось прочитать историю проверки сред: {error}'
+                self.environment_history = {}
+            self.logger, self.log_path = self.open_log()
+            root.title(f'{APP_NAME} · версия {APP_VERSION}')
+            width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+            root.geometry(f'{min(1140, width - 32)}x{min(700, height - 96)}')
+            root.minsize(min(640, width - 24), min(445, height - 80))
+            root.protocol('WM_DELETE_WINDOW', self.close)
+            configure_theme(root)
+            self.app_icon = tk.PhotoImage(master=root, file=str(HERE / 'dno-gia.png'))
+            self.header_icon = tk.PhotoImage(master=root, file=str(HERE / 'dno-gia-header.png'))
+            root.iconphoto(True, self.app_icon, self.header_icon)
+
+            footer = ttk.Frame(root, padding=(12, 7), style='Footer.TFrame')
+            footer.pack(side='bottom', fill='x')
+            body = ttk.Frame(root)
+            body.pack(fill='both', expand=True)
+            navigation = ttk.Frame(body, padding=(12, 20), style='Nav.TFrame')
+            navigation.pack(side='left', fill='y')
+            ttk.Label(navigation, text=APP_AUTHOR, style='NavBrand.TLabel').pack(anchor='w', padx=8)
+            ttk.Label(navigation, text='Москва', style='NavCity.TLabel').pack(anchor='w', padx=8, pady=(1, 14))
+            ttk.Button(navigation, text='ⓘ', width=3, style='Nav.TButton', command=self.show_about).pack(
+                side='bottom', anchor='w', pady=(8, 0))
+            main = ttk.Frame(body, padding=(20, 18, 15, 10))
+            main.pack(side='left', fill='both', expand=True)
+            self.tabs = ttk.Notebook(main, style='Nav.TNotebook')
+            self.tabs.pack(fill='both', expand=True)
+            self.nav_buttons = {}
+            self.nav_icons = {}
+            for title, icon, build in (('Главная', 'home', self.build_prepare),
+                                       ('Ручная настройка', 'manual', self.build_manual),
+                                       ('Принтеры', 'print', self.build_printers),
+                                       ('Резервные копии', 'backup', self.build_backups),
+                                       ('Журнал', 'log', self.build_log)):
+                page = ttk.Frame(self.tabs)
+                build(page)
+                button = ttk.Button(navigation, text=title, width=17, style='Nav.TButton', compound='left',
+                                    image=root.dno_icons[icon, False],
+                                    command=lambda page=page: self.tabs.select(page))
+                button.pack(fill='x', pady=(0, 4))
+                self.nav_buttons[str(page)] = button
+                self.nav_icons[str(page)] = icon
+            self.tabs.bind('<<NotebookTabChanged>>', self.highlight_section)
+            self.highlight_section()
+            self.status = tk.StringVar(value='Готово к работе')
+            self.progress_percent = tk.StringVar()
+            self.current_task = tk.StringVar()
+            status_label = ttk.Label(footer, textvariable=self.status, style='Footer.TLabel')
+            status_label.pack(fill='x')
+            task_row = ttk.Frame(footer, style='Footer.TFrame')
+            task_row.pack(fill='x', pady=(3, 0))
+            ttk.Label(task_row, textvariable=self.progress_percent, style='Footer.TLabel', width=7).pack(side='left')
+            task_label = ttk.Label(task_row, textvariable=self.current_task, style='Footer.TLabel')
+            task_label.pack(side='left', fill='x', expand=True)
+            progress_row = ttk.Frame(footer, style='Footer.TFrame')
+            progress_row.pack(fill='x', pady=(4, 1))
+            progress_row.columnconfigure(0, weight=1)
+            self.progress = ttk.Progressbar(progress_row, mode='determinate')
+            self.progress.grid(row=0, column=0, sticky='ew', padx=(0, 10))
+            self.stop_preparation = ttk.Button(progress_row, text='Остановить', command=self.request_preparation_stop)
+            self.stop_preparation.grid(row=0, column=1)
+
+            def resize_footer(event):
+                status_label.configure(wraplength=event.width - 24)
+                task_label.configure(wraplength=max(100, event.width - 80))
+
+            footer.bind('<Configure>', resize_footer)
+
+            def resize_navigation(event):
+                if event.widget == root:
+                    columns = 15 if event.width < 1030 else 17
+                    for button in self.nav_buttons.values():
+                        if int(button['width']) != columns:
+                            button.configure(width=columns)
+
+            root.bind('<Configure>', resize_navigation)
+            previous = self.log_tail()
+            if previous:
+                self.display_log(previous)
+            if history_error:
+                self.append(history_error)
+            try:
+                self.set_manual_selection(read_manual_profile(self.manual_profile_path))
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as error:
+                self.append(f'Не удалось загрузить сохранённый выбор ручной настройки: {error}')
+            self.update_buttons()
+            self.events_reader, self.events_writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            root.createfilehandler(self.events_reader, tk.READABLE, self.dispatch_events)
+            root.bind('<Destroy>', self.close_events, add='+')
+            root.after_idle(self.refresh)
+            root.after_idle(self.check_readiness)
+
+        def show_about(self):
+            if self.about_dialog is not None and self.about_dialog.winfo_exists():
+                self.about_dialog.lift()
+                return
+            dialog = self.about_dialog = tk.Toplevel(self.root)
+            dialog.title('О программе')
+            dialog.transient(self.root)
+            box = ttk.Frame(dialog, padding=16)
+            box.pack(fill='both', expand=True)
+            ttk.Label(box, text=APP_NAME, image=self.header_icon, compound='left').pack(anchor='w')
+            ttk.Label(box, text=f'Версия {APP_VERSION} · {APP_AUTHOR} · Москва').pack(anchor='w', pady=(5, 12))
+            ttk.Button(box, text='Открыть репозиторий на GitHub',
+                       command=lambda: webbrowser.open(release_updates.REPOSITORY_URL)).pack(anchor='w', fill='x')
+            self.update_check_button = ttk.Button(box, text='Проверить обновления', command=self.check_for_update)
+            self.update_check_button.pack(anchor='w', fill='x', pady=(6, 0))
+            self.update_check_button.configure(state='disabled' if self.update_check_running else 'normal')
+            ttk.Label(box, textvariable=self.update_feedback, wraplength=315).pack(anchor='w', pady=(6, 0))
+
+        def check_for_update(self, automatic=False):
+            if self.update_check_running:
+                return
+            self.update_check_running = True
+            self.update_feedback.set('Проверка GitHub…')
+            if self.about_dialog and self.about_dialog.winfo_exists():
+                self.update_check_button.configure(state='disabled')
+
+            def work():
+                try:
+                    release = release_updates.latest(APP_VERSION)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.post_event(('app-update-result', automatic, None, str(error)))
+                else:
+                    self.post_event(('app-update-result', automatic, release, ''))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_update_result(self, automatic, release, error):
+            self.update_check_running = False
+            dialog = self.about_dialog
+            if dialog and dialog.winfo_exists():
+                self.update_check_button.configure(state='normal')
+            else:
+                dialog = self.root
+            if self.closing.is_set():
+                return
+            if not release:
+                self.update_feedback.set(error or 'Установлена актуальная версия.')
+                if error:
+                    self.append(f'Проверка обновлений: {error}')
+                return
+            self.update_feedback.set(f'Доступна версия {release.version}.')
+            if self.busy or self.testing_environments or self.finalizing_network or self.pending_network:
+                if automatic:
+                    self.show_about()
+                self.update_feedback.set(f'Доступна версия {release.version}. Повторите проверку после завершения операции.')
+                return
+            if HERE != SYSTEM_INSTALL:
+                if messagebox.askyesno('Доступно обновление',
+                                       f'Доступна версия {release.version}. Открыть страницу загрузки?', parent=dialog):
+                    webbrowser.open(f'{release_updates.REPOSITORY_URL}/releases/latest')
+                return
+            if not messagebox.askyesno('Доступно обновление',
+                                       f'Установить версию {release.version}? Настройки и резервные копии сохранятся.',
+                                       parent=dialog):
+                return
+
+            def done(code):
+                if code != 0:
+                    self.status.set('Не удалось обновить программу. Подробности в журнале.')
+                    messagebox.showerror('Обновление', self.status.get(), parent=self.root)
+                    return
+                self.status.set('Обновление установлено.')
+                messagebox.showinfo('Обновление', 'Обновление установлено. Откройте программу заново.', parent=self.root)
+                self.root.after_idle(self.root.destroy)
+
+            self.execute('Обновление программы…', lambda: self.stream('app', 'app-update', release.version), done, True)
+
+        def highlight_section(self, _event=None):
+            for section, button in self.nav_buttons.items():
+                active = section == self.tabs.select()
+                button.configure(style='NavActive.TButton' if active else 'Nav.TButton',
+                                 image=self.root.dno_icons[self.nav_icons[section], active])
+            if (self.tabs.select() == str(self.backups_tab) and not self.backups_requested
+                    and not self.busy and not self.finalizing_network):
+                self.backups_requested = True
+                self.root.after_idle(lambda: self.backup_request('list'))
+
+        def on_backup_tab_changed(self, _event=None):
+            for kind, (page, *_) in self.file_backup_tables.items():
+                if self.backup_tabs.select() == str(page):
+                    self.refresh_file_backups(kind)
+                    break
+
+        def scrollable_page(self, parent):
+            viewport = tk.Canvas(parent, background=colors['bg'], highlightthickness=0, width=1, height=1)
+            scrollbar = ttk.Scrollbar(parent, orient='vertical', command=viewport.yview)
+            scrollbar.pack(side='right', fill='y')
+            viewport.pack(side='left', fill='both', expand=True)
+            viewport.configure(yscrollcommand=scrollbar.set)
+            content = ttk.Frame(viewport, padding=(0, 0, 8, 5))
+            page = viewport.create_window((0, 0), anchor='nw', window=content)
+            content.bind('<Configure>', lambda _event: viewport.configure(scrollregion=viewport.bbox('all')))
+            viewport.bind('<Configure>', lambda event: viewport.itemconfigure(page, width=event.width))
+            return viewport, content
+
+        def bind_page_scroll(self, viewport, widget):
+            def wheel(event):
+                up = event.num == 4 if event.num in (4, 5) else event.delta > 0
+                viewport.yview_scroll(-1 if up else 1, 'units')
+
+            def reveal(event):
+                bounds = viewport.bbox('all')
+                if bounds is None:
+                    return
+                top = viewport.canvasy(event.widget.winfo_rooty() - viewport.winfo_rooty())
+                bottom = top + event.widget.winfo_height()
+                extent = bounds[3]
+                height = viewport.winfo_height()
+                origin = viewport.canvasy(0)
+                if extent > height:
+                    if top < origin:
+                        viewport.yview_moveto(max(0, top - 5) / extent)
+                    elif bottom > origin + height:
+                        viewport.yview_moveto((bottom - height + 5) / extent)
+
+            def bind_tree(item):
+                for pattern in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                    item.bind(pattern, wheel)
+                if isinstance(item, (ttk.Button, ttk.Checkbutton)):
+                    item.bind('<FocusIn>', reveal, add='+')
+                for child in item.winfo_children():
+                    bind_tree(child)
+
+            bind_tree(widget)
+
+        def pack_action_rows(self, frame, buttons):
+            def arrange(event):
+                needed = sum(button.winfo_reqwidth() + 7 for button in buttons)
+                columns = len(buttons) if needed <= event.width else 2 if event.width >= 360 else 1
+                for index, button in enumerate(buttons):
+                    row, column = divmod(index, columns)
+                    button.grid(row=row, column=column, sticky='w', padx=(0, 7), pady=(0, 4))
+
+            frame.bind('<Configure>', arrange)
+
+        def build_prepare(self, tab):
+            self.tabs.add(tab, text='Главная')
+            page_title = ttk.Label(tab, text=APP_NAME, image=self.header_icon, compound='left', style='Title.TLabel')
+            page_title.pack(anchor='w', pady=(0, 15))
+
+            def resize_heading(event):
+                page_title.configure(style='CompactTitle.TLabel' if event.width < 510 else 'Title.TLabel',
+                                     wraplength=max(1, event.width - 60))
+
+            tab.bind('<Configure>', resize_heading, add='+')
+            viewport, tab = self.scrollable_page(tab)
+            actions = ttk.Frame(tab)
+            actions.pack(fill='x', pady=(0, 14))
+            self.start = ttk.Button(actions, text='Выполнить полную подготовку',
+                                    image=self.root.dno_icons['play', 'white'], compound='left',
+                                    command=lambda: self.prepare(full=True), style='Prepare.TButton')
+            self.start.grid(row=0, column=0, sticky='w', padx=(0, 8))
+            self.reboot = ttk.Button(actions, text='Перезагрузить ПК', command=self.restart, style='Warn.TButton')
+            self.reboot.grid(row=0, column=2, sticky='w')
+            self.prepare_scanner = ttk.Button(actions, text='Подготовить сканер для ГИА', command=self.open_scanner)
+            self.prepare_scanner.grid(row=0, column=1, sticky='w', padx=(0, 8))
+            dashboard = ttk.Frame(tab)
+            dashboard.pack(fill='x')
+            dashboard.columnconfigure(0, weight=3)
+            dashboard.columnconfigure(1, weight=2)
+            info = ttk.Frame(dashboard, padding=(15, 14), style='Card.TFrame')
+            info.grid(row=0, column=1, sticky='new')
+            info.columnconfigure(1, weight=1)
+            ttk.Label(info, text='Информация о системе', style='CardTitle.TLabel').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 6))
+            os_name = 'МОС12'
+            try:
+                os_name = next(line.split('=', 1)[1].strip('"') for line in Path('/etc/os-release').read_text().splitlines()
+                               if line.startswith('PRETTY_NAME='))
+            except (OSError, StopIteration):
+                pass
+            for row, (label, value) in enumerate((('Имя ПК', os.uname().nodename.split('.')[0]), ('ОС', os_name),
+                                                  ('Пользователь', getuser()), ('Рабочий стол', os.environ.get('XDG_CURRENT_DESKTOP', '—')),
+                                                  ('Свободно на /', f'{shutil.disk_usage("/").free / 2**30:.1f} ГиБ')), start=1):
+                ttk.Label(info, text=label, style='CardMuted.TLabel').grid(row=row, column=0, sticky='w', padx=(0, 10), pady=2)
+                ttk.Label(info, text=value, style='Card.TLabel', wraplength=190).grid(row=row, column=1, sticky='w')
+            self.network_labels = {}
+            for row, (key, title) in zip((6, 9, 10), (('internet', 'Интернет'), ('repos', 'Репозитории МОС'),
+                                                    ('time', 'Время'))):
+                ttk.Label(info, text=title, style='CardMuted.TLabel').grid(row=row, column=0, sticky='w', pady=2, padx=(0, 10))
+                label = ttk.Label(info, text='Проверяется…', wraplength=137, style='CardMuted.TLabel')
+                label.grid(row=row, column=1, sticky='w')
+                self.network_labels[key] = label
+            self.disable_internet = ttk.Button(info, text='Отключить интернет', command=self.request_network_disable)
+            self.disable_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
+            self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network)
+            self.restore_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
+            self.restore_internet.grid_remove()
+            self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.synchronize_now)
+            self.sync_clock.grid(row=11, column=0, columnspan=2, sticky='ew', pady=2)
+            self.sync_clock.grid_remove()
+            release = os.uname().release
+            ttk.Label(info, text='Ядро Linux', style='CardMuted.TLabel').grid(row=12, column=0, sticky='w', pady=2, padx=(0, 10))
+            ttk.Label(info, text=release, style='Card.TLabel', wraplength=145).grid(row=12, column=1, sticky='w')
+            minimum = '.'.join(map(str, MIN_EXAM_KERNEL))
+            note = f'Для экзаменов рекомендовано ядро {minimum} и новее.'
+            note_style = 'CardMuted.TLabel'
+            version = re.match(r'^(\d+)\.(\d+)', release)
+            if version:
+                if tuple(map(int, version.groups())) >= MIN_EXAM_KERNEL:
+                    note, note_style = '✓ ' + note, 'CardGood.TLabel'
+                else:
+                    note = f'Ядро ниже рекомендованного для экзаменов ({minimum}).'
+                    note_style = 'CardWarn.TLabel'
+            ttk.Label(info, text=note, style=note_style, wraplength=260).grid(
+                row=13, column=0, columnspan=2, sticky='w', pady=(1, 4))
+            self.kernel_update = ttk.Button(info, text='Обновить ядро…', command=self.choose_kernel)
+            self.kernel_update.grid(row=14, column=0, columnspan=2, sticky='ew', pady=2)
+            readiness = ttk.Frame(dashboard, padding=(15, 14), style='Card.TFrame')
+            readiness.grid(row=0, column=0, sticky='new', padx=(0, 12))
+            readiness.columnconfigure((1, 2), weight=1)
+            ttk.Label(readiness, text='Готовность к экзаменам', style='CardTitle.TLabel').grid(
+                row=0, column=0, columnspan=3, sticky='w', pady=(0, 6))
+            labels_by_column = [[], [], []]
+            for column, title in enumerate(('Экзамен', 'Станция', 'Принтер / среды')):
+                heading = ttk.Label(readiness, text=title, style='CardMuted.TLabel')
+                heading.grid(row=1, column=column, sticky='w', padx=(0, 8), pady=(0, 3))
+                labels_by_column[column].append(heading)
+            self.exam_labels = {}
+            for index, exam in enumerate(diagnostics.EXAMS):
+                row = 2 + index * 2
+                exam_label = ttk.Label(readiness, text=exam, style='Card.TLabel', wraplength=155)
+                exam_label.grid(row=row, column=0, sticky='w', padx=(0, 8), pady=6)
+                station = ttk.Label(readiness, text='Проверяется…', style='ReadyPending.TLabel', wraplength=100)
+                station.grid(row=row, column=1, sticky='w', padx=(0, 8), pady=4)
+                equipment = ttk.Label(readiness, text='Проверяется…', style='ReadyPending.TLabel', wraplength=135)
+                equipment.grid(row=row, column=2, sticky='w', pady=4)
+                self.exam_labels[exam] = station, equipment
+                for labels, widget in zip(labels_by_column, (exam_label, station, equipment)):
+                    labels.append(widget)
+                ttk.Frame(readiness, height=1, style='Divider.TFrame').grid(
+                    row=row + 1, column=0, columnspan=3, sticky='ew')
+            self.environment_last_check = ttk.Label(readiness, style='CardMuted.TLabel', wraplength=305)
+            self.environment_last_check.grid(row=10, column=0, columnspan=3, sticky='w', pady=(9, 0))
+            self.environment_reminder = ttk.Label(readiness, style='CardWarn.TLabel', wraplength=305,
+                                                  text='Среды проверялись больше месяца назад. Рекомендуется проверить их ещё раз.')
+            self.environment_reminder.grid(row=11, column=0, columnspan=3, sticky='w', pady=(4, 0))
+            self.environment_reminder.grid_remove()
+            self.readiness_remaining = ttk.Label(readiness, style='CardWarn.TLabel', wraplength=305)
+            self.readiness_remaining.grid(row=12, column=0, columnspan=3, sticky='w', pady=(4, 0))
+            self.readiness_remaining.grid_remove()
+            controls = ttk.Frame(readiness, style='Panel.TFrame')
+            controls.grid(row=14, column=0, columnspan=3, sticky='ew', pady=(7, 0))
+            ttk.Button(controls, text='Подробности', command=self.show_check_details).pack(side='left')
+            self.check_again = ttk.Button(controls, text='Перепроверить', command=self.check_readiness)
+            self.check_again.pack(side='right')
+            self.check_programming = ttk.Button(readiness, text='Проверить среды программирования',
+                                                command=self.open_environment_checks, style='Action.TButton')
+            self.check_programming.grid(row=13, column=0, columnspan=3, sticky='w', pady=(9, 0))
+
+            layout = None
+
+            def fit_readiness(event):
+                space = max(180, event.width - 54)
+                for column, (share, labels) in enumerate(zip((0.40, 0.25, 0.35), labels_by_column)):
+                    for index, label in enumerate(labels):
+                        width = round(space * share) - (10 if column and index else 0)
+                        if int(label['wraplength'] or 0) != width:
+                            label.configure(wraplength=width)
+
+            def resize_dashboard(event):
+                nonlocal layout
+                usable = event.width - 8
+                stacked = usable < 750
+                secondary_width = self.reboot.winfo_reqwidth() + self.prepare_scanner.winfo_reqwidth() + 8
+                inline = usable >= self.start.winfo_reqwidth() + secondary_width + 8
+                separate = not inline and usable < secondary_width
+                next_layout = stacked, inline, separate
+                if next_layout == layout:
+                    return
+                layout = next_layout
+                if (int(info.grid_info()['row']) == 1) != stacked:
+                    readiness.grid_configure(columnspan=2 if stacked else 1, padx=0 if stacked else (0, 12))
+                    info.grid_configure(row=1 if stacked else 0, column=0 if stacked else 1, columnspan=2 if stacked else 1,
+                                        pady=(10, 0) if stacked else 0)
+                self.start.grid_configure(columnspan=1 if inline else 3, padx=(0, 8) if inline else 0)
+                self.prepare_scanner.grid_configure(row=0 if inline else 1, column=1 if inline else 0,
+                                                    pady=0 if inline else (7, 0), padx=0 if separate else (0, 8))
+                self.reboot.grid_configure(row=0 if inline else 2 if separate else 1,
+                                           column=2 if inline else 0 if separate else 1, pady=0 if inline else (7, 0))
+
+            viewport.bind('<Configure>', resize_dashboard, add='+')
+            readiness.bind('<Configure>', fit_readiness)
+            self.bind_page_scroll(viewport, viewport)
+
+        def build_manual(self, tab):
+            self.tabs.add(tab, text='Ручная настройка')
+            ttk.Label(tab, text='Ручная настройка', style='Title.TLabel').pack(anchor='w', pady=(0, 10))
+            controls = ttk.Frame(tab, padding=(0, 7, 0, 0))
+            controls.pack(side='bottom', fill='x')
+            self.start_selected = ttk.Button(controls, text='Выполнить выбранное', command=self.prepare,
+                                             style='Action.TButton')
+            self.start_selected.pack(fill='x', pady=(0, 6))
+            ttk.Button(controls, text='Сохранить профиль…', command=self.export_manual_profile).pack(side='left', padx=(0, 6))
+            ttk.Button(controls, text='Загрузить профиль…', command=self.import_manual_profile).pack(side='left')
+            self.vars = {}
+            self.option_buttons = {}
+            viewport, groups = self.scrollable_page(tab)
+            for name, actions in PREPARATION_GROUPS:
+                group = ttk.Frame(groups, padding=(12, 9), style='Card.TFrame')
+                group.pack(fill='x', pady=(0, 6))
+                ttk.Label(group, text=name, style='CardTitle.TLabel').pack(anchor='w', pady=(0, 5))
+                for key, title in actions:
+                    self.vars[key] = tk.BooleanVar()
+                    button = ttk.Checkbutton(group, text=title, variable=self.vars[key],
+                                             command=self.manual_selection_changed)
+                    self.option_buttons[key] = button
+                    if key not in CONDITIONAL_ACTIONS:
+                        button.pack(anchor='w', pady=2)
+            self.bind_page_scroll(viewport, viewport)
+
+        def set_manual_selection(self, actions):
+            for key, variable in self.vars.items():
+                variable.set(key in actions)
+
+        def manual_selection(self):
+            return [key for key, variable in self.vars.items() if variable.get()]
+
+        def available_manual_selection(self):
+            return [key for key in self.manual_selection()
+                    if key not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[key])]
+
+        def manual_selection_changed(self):
+            try:
+                write_manual_profile(self.manual_profile_path, self.manual_selection())
+            except OSError as error:
+                self.status.set('Не удалось сохранить выбор ручной настройки.')
+                self.append(f'Ручная настройка: {error}')
+            self.update_buttons()
+
+        def export_manual_profile(self):
+            path = filedialog.asksaveasfilename(title='Сохранить профиль', initialfile='gia-profile.json',
+                                                defaultextension='.json', filetypes=[('Профиль ГИА', '*.json')],
+                                                parent=self.root)
+            if path:
+                try:
+                    write_manual_profile(Path(path), self.manual_selection())
+                except OSError as error:
+                    messagebox.showerror('Не удалось сохранить профиль', str(error), parent=self.root)
+                else:
+                    self.status.set('Профиль ручной настройки сохранён.')
+
+        def import_manual_profile(self):
+            path = filedialog.askopenfilename(title='Загрузить профиль', filetypes=[('Профиль ГИА', '*.json')],
+                                             parent=self.root)
+            if path:
+                try:
+                    actions = read_manual_profile(Path(path))
+                    write_manual_profile(self.manual_profile_path, (key for key in self.vars if key in actions))
+                except (OSError, ValueError) as error:
+                    messagebox.showerror('Не удалось загрузить профиль', str(error), parent=self.root)
+                else:
+                    self.set_manual_selection(actions)
+                    self.status.set('Профиль ручной настройки загружен.')
+                    self.update_buttons()
+
+        def build_printers(self, tab):
+            self.printers_tab = tab
+            self.tabs.add(tab, text='Принтеры')
+            ttk.Label(tab, text='Обнаруженные принтеры', font=('sans-serif', 13, 'bold')).pack(anchor='w')
+            self.summary = tk.StringVar(value='Поиск запускается при открытии программы.')
+            ttk.Label(tab, textvariable=self.summary, wraplength=700, style='Muted.TLabel').pack(anchor='w', pady=(4, 9))
+            table = ttk.Frame(tab)
+            table.pack(fill='both', expand=True)
+            self.tree = ttk.Treeview(table, columns=('printer', 'link', 'state'), show='headings', selectmode='browse', height=7)
+            for column, text, width in [('printer', 'Устройство', 420), ('link', 'Подключение', 130), ('state', 'Очередь CUPS', 220)]:
+                self.tree.heading(column, text=text)
+                self.tree.column(column, width=width, minwidth=95, stretch=column != 'link')
+            scroll = ttk.Scrollbar(table, orient='vertical', command=self.tree.yview)
+            self.tree.configure(yscrollcommand=scroll.set)
+            self.tree.pack(side='left', fill='both', expand=True)
+            scroll.pack(side='right', fill='y')
+            self.tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
+            self.detail = tk.StringVar()
+            ttk.Label(tab, textvariable=self.detail, wraplength=690, style='Muted.TLabel').pack(anchor='w', pady=(7, 5))
+            self.default = tk.BooleanVar()
+            self.as_default = ttk.Checkbutton(tab, text='Назначить системным принтером по умолчанию', variable=self.default)
+            self.as_default.pack(anchor='w', pady=(0, 8))
+            controls = ttk.Frame(tab)
+            controls.pack(fill='x')
+            self.search = ttk.Button(controls, text='Обновить', command=self.refresh)
+            self.search_admin = ttk.Button(controls, text='Полный поиск', command=lambda: self.refresh(True))
+            self.add = ttk.Button(controls, text='Настроить принтер', command=self.add_printer)
+            self.wiki = ttk.Button(controls, text='Открыть рецепт', command=self.open_recipe)
+            native = ttk.Button(controls, text='Параметры печати', command=self.open_print_settings)
+            self.pack_action_rows(controls, (self.search, self.search_admin, self.add, self.wiki, native))
+            ttk.Label(tab, text='Сканеры', style='CardTitle.TLabel').pack(anchor='w', pady=(12, 3))
+            self.scanner_summary = ttk.Label(tab, text='Проверяется…', wraplength=750, style='Muted.TLabel')
+            self.scanner_summary.pack(anchor='w')
+            ttk.Button(tab, text='Проверить сканеры', command=self.check_scanners).pack(anchor='w', pady=(6, 0))
+
+        def build_backups(self, tab):
+            self.backups_tab = tab
+            self.tabs.add(tab, text='Резервные копии')
+            ttk.Label(tab, text='Резервные копии', style='Title.TLabel').pack(anchor='w', pady=(0, 10))
+            self.backup_tabs = ttk.Notebook(tab)
+            self.backup_tabs.pack(fill='both', expand=True)
+            tab = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
+            self.backup_tabs.add(tab, text='Снимки Btrfs')
+            ttk.Label(tab, text='Снимки системы (/) и домашнего раздела (/home)',
+                      style='Muted.TLabel').pack(anchor='w', pady=(2, 12))
+            card = ttk.Frame(tab, padding=10, style='Card.TFrame')
+            card.pack(fill='both', expand=True)
+            table = ttk.Frame(card)
+            table.pack(fill='both', expand=True)
+            self.backup_tree = ttk.Treeview(table, columns=('date', 'volumes', 'reason'), show='headings', selectmode='browse')
+            for column, name, width in (('date', 'Дата и время', 200), ('volumes', 'Подтома', 115), ('reason', 'Создание', 215)):
+                self.backup_tree.heading(column, text=name)
+                self.backup_tree.column(column, width=width, minwidth=95)
+            scrollbar = ttk.Scrollbar(table, orient='vertical', command=self.backup_tree.yview)
+            self.backup_tree.configure(yscrollcommand=scrollbar.set)
+            self.backup_tree.pack(side='left', fill='both', expand=True)
+            scrollbar.pack(side='right', fill='y')
+            self.backup_tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
+            self.backup_summary = tk.StringVar(value='Обновите список, чтобы загрузить данные Btrfs.')
+            ttk.Label(card, textvariable=self.backup_summary, style='CardMuted.TLabel', wraplength=740).pack(anchor='w', pady=(7, 0))
+            buttons = ttk.Frame(tab)
+            buttons.pack(fill='x', pady=(10, 0))
+            self.backup_refresh = ttk.Button(buttons, text='Обновить', command=lambda: self.backup_request('list'))
+            self.backup_create = ttk.Button(buttons, text='Создать копию', command=lambda: self.backup_request('create'),
+                                            style='Action.TButton')
+            self.backup_restore = ttk.Button(buttons, text='Восстановить…', command=self.confirm_restore)
+            self.backup_delete = ttk.Button(buttons, text='Удалить…', command=self.confirm_backup_delete,
+                                            style='Danger.TButton')
+            self.pack_action_rows(buttons, (self.backup_refresh, self.backup_create, self.backup_restore, self.backup_delete))
+            self.build_file_backups('desktop', 'Копии рабочего стола', (('date', 'Дата и время'),))
+            self.build_file_backups('configs', 'Копии конфигураций ГИА',
+                                    (('date', 'Дата и время'), ('program', 'Программа')))
+            self.backup_tabs.bind('<<NotebookTabChanged>>', self.on_backup_tab_changed)
+
+        def build_file_backups(self, kind, title, columns):
+            page = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
+            self.backup_tabs.add(page, text=title)
+            card = ttk.Frame(page, padding=10, style='Card.TFrame')
+            card.pack(fill='both', expand=True)
+            table = ttk.Frame(card)
+            table.pack(fill='both', expand=True)
+            tree = ttk.Treeview(table, columns=[key for key, _ in columns], show='headings', selectmode='browse')
+            for key, label in columns:
+                tree.heading(key, text=label)
+            scroll = ttk.Scrollbar(table, orient='vertical', command=tree.yview)
+            tree.configure(yscrollcommand=scroll.set)
+            tree.pack(side='left', fill='both', expand=True)
+            scroll.pack(side='right', fill='y')
+            tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
+            summary = tk.StringVar()
+            ttk.Label(card, textvariable=summary, style='CardMuted.TLabel').pack(anchor='w', pady=(7, 0))
+            buttons = ttk.Frame(page)
+            buttons.pack(fill='x', pady=(10, 0))
+            refresh = ttk.Button(buttons, text='Обновить', command=lambda: self.refresh_file_backups(kind))
+            restore = ttk.Button(buttons, text='Восстановить…', command=lambda: self.restore_file_backup(kind))
+            refresh.pack(side='left', padx=(0, 7))
+            restore.pack(side='left')
+            self.file_backup_tables[kind] = page, tree, summary, {}, refresh, restore
+
+        def refresh_file_backups(self, kind):
+            _, tree, summary, rows, _, _ = self.file_backup_tables[kind]
+            selected = tree.selection()
+            tree.delete(*tree.get_children())
+            rows.clear()
+            try:
+                entries = list(self.file_backups.rows(kind))
+            except (OSError, RuntimeError, ValueError) as error:
+                summary.set(str(error))
+            else:
+                for stamp, date, program in entries:
+                    key = f'{stamp}:{program}'
+                    rows[key] = stamp, date, program
+                    tree.insert('', 'end', iid=key, values=(date, program) if program else (date,))
+                if selected and selected[0] in rows:
+                    tree.selection_set(selected[0])
+                summary.set(f'Записей: {len(rows)}' if rows else 'Резервных копий пока нет.')
+                if os.geteuid() == 0:
+                    summary.set('Откройте программу из учётной записи, которой принадлежат резервные копии.')
+            self.update_buttons()
+
+        def restore_file_backup(self, kind):
+            _, tree, _, rows, _, _ = self.file_backup_tables[kind]
+            selected = tree.selection()
+            if not selected:
+                return
+            stamp, date, program = rows[selected[0]]
+            subject = f'конфигурацию {program}' if program else 'рабочий стол'
+            prompt = (f'Восстановить {subject} из копии от {date}?\n\n'
+                      'Текущая версия будет сохранена в отдельную копию.')
+            if program:
+                prompt += '\n\nПеред восстановлением закройте эту программу.'
+            if not messagebox.askokcancel('Восстановление',
+                                          prompt, parent=self.root):
+                return
+
+            def done(saved):
+                if saved:
+                    self.append(f'Копия текущей версии сохранена в {saved}.')
+                self.status.set('Восстановление завершено.')
+                self.refresh_file_backups(kind)
+
+            self.execute(f'Восстанавливаем {subject}…', lambda: self.file_backups.restore(kind, stamp, program), done)
+
+        def selection_backup(self):
+            row = self.backup_tree.selection()
+            return next((item for item in self.backup_rows if row and item['id'] == row[0]), None)
+
+        def backup_request(self, action, **values):
+            if self.busy:
+                return
+            if action == 'list':
+                self.backups_requested = True
+            labels = {'list': 'Чтение резервных копий Btrfs…', 'create': 'Создание снимков / и /home…',
+                      'restore': 'Подготовка восстановления Btrfs…', 'delete': 'Удаление резервной копии Btrfs…'}
+            payload = json.dumps({'action': action, **values}, ensure_ascii=False)
+
+            def work():
+                if backup_session:
+                    return backup_session.request({'action': action, **values})
+                args, env = admin_command('app', 'backups', payload)
+                result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                        encoding='utf-8', errors='replace')
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or 'Операция с резервными копиями отменена.')
+                return json.loads(result.stdout)
+
+            def done(data):
+                self.show_backups(data)
+                if action == 'restore':
+                    self.append('Снимки подготовлены. Для применения перезагрузите компьютер.\n')
+                    if messagebox.askyesno('Восстановление подготовлено', 'Перезагрузить компьютер сейчас?', parent=self.root):
+                        reboot = (lambda: backup_session.request({'action': 'reboot'})) if backup_session else (lambda: self.stream('app', 'reboot'))
+                        self.execute('Запрос на перезагрузку…', reboot,
+                                     lambda code: self.action_done('Перезагрузка', code), True)
+                elif action == 'create':
+                    self.append('Создана резервная копия системы и /home.\n')
+                elif action == 'delete':
+                    self.append('Резервная копия удалена.\n')
+
+            self.execute(labels[action], work, done)
+
+        def show_backups(self, data):
+            self.backup_rows = data['copies']
+            self.backup_status = data['status']
+            self.backup_problem = data['problem']
+            self.backup_audit = data['audit']
+            selected = self.backup_tree.selection()
+            self.backup_tree.delete(*self.backup_tree.get_children())
+            for item in self.backup_rows:
+                date = self.copy_date(item)
+                self.backup_tree.insert('', 'end', iid=item['id'], values=(date, '/ и /home', item['reason']))
+            if selected and self.backup_tree.exists(selected[0]):
+                self.backup_tree.selection_set(selected[0])
+            details = {'restart': 'Восстановление подготовлено. Чтобы применить его, перезагрузите компьютер.',
+                       'interrupted': 'Обнаружено прерванное восстановление. Сведения доступны в журнале Btrfs.'}
+            report = details.get(self.backup_status) or self.backup_problem or (
+                f'Найдено резервных копий: {len(self.backup_rows)}.' if self.backup_rows else 'Резервных копий пока нет.')
+            self.backup_summary.set(report)
+            self.status.set('Список резервных копий обновлён')
+
+        @staticmethod
+        def copy_date(copy):
+            return datetime.fromisoformat(copy['date']).astimezone().strftime('%d.%m.%Y  %H:%M:%S')
+
+        def confirm_restore(self):
+            copy = self.selection_backup()
+            if not copy:
+                return
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Восстановить резервную копию')
+            dialog.configure(background=colors['bg'])
+            dialog.transient(self.root)
+            dialog.resizable(False, False)
+            content = ttk.Frame(dialog, padding=20)
+            content.pack(fill='both', expand=True)
+            ttk.Label(content, text='Восстановление / и /home', style='Title.TLabel').pack(anchor='w')
+            ttk.Label(content, text=f'Будет использована копия от {self.copy_date(copy)}. Изменения вступят в силу после перезагрузки.\n\n'
+                                   'Создать резервную копию текущего состояния перед восстановлением?',
+                      wraplength=565, justify='left', style='Muted.TLabel').pack(anchor='w', pady=(10, 16))
+            buttons = ttk.Frame(content)
+            buttons.pack(fill='x')
+
+            def proceed(preserve):
+                dialog.destroy()
+                self.backup_request('restore', id=copy['id'], preserve=preserve)
+
+            primary = ttk.Button(buttons, text='Создать копию и восстановить', command=lambda: proceed(True), style='Action.TButton')
+            primary.pack(side='left', padx=(0, 7))
+            ttk.Button(buttons, text='Восстановить без копии', command=lambda: proceed(False)).pack(side='left', padx=(0, 7))
+            ttk.Button(buttons, text='Отмена', command=dialog.destroy).pack(side='left')
+            dialog.bind('<Escape>', lambda _event: dialog.destroy())
+            dialog.update_idletasks()
+            left = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_reqwidth()) // 2
+            top = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_reqheight()) // 2
+            dialog.geometry(f'+{max(0, left)}+{max(0, top)}')
+            dialog.grab_set()
+            primary.focus_set()
+
+        def confirm_backup_delete(self):
+            copy = self.selection_backup()
+            if copy and messagebox.askyesno('Удалить резервную копию',
+                                           f'Удалить оба снимка из копии от {self.copy_date(copy)}?',
+                                           icon='warning', default='no', parent=self.root):
+                self.backup_request('delete', id=copy['id'])
+
+        def build_log(self, tab):
+            self.log_tab = tab
+            self.tabs.add(tab, text='Журнал')
+            header = ttk.Frame(tab)
+            header.pack(fill='x', pady=(0, 11))
+            ttk.Label(header, text='Журнал', style='Title.TLabel').pack(side='left')
+            ttk.Button(header, text='Сохранить журнал…', command=self.save_log, style='Action.TButton').pack(side='right')
+            self.add_log_view(tab, 20)
+
+        def add_log_view(self, parent, height):
+            view = ttk.Frame(parent)
+            view.pack(fill='both', expand=True)
+            log = tk.Text(view, wrap='word', state='disabled', relief='flat', padx=9, pady=6, height=height,
+                          font=('monospace', 9), background=colors['field'], foreground=colors['text'],
+                          selectbackground=colors['selected'], highlightthickness=0)
+            scroll = ttk.Scrollbar(view, orient='vertical', command=log.yview)
+            log.config(yscrollcommand=scroll.set)
+            log.pack(side='left', fill='both', expand=True)
+            scroll.pack(side='right', fill='y')
+            self.log_widgets.append(log)
+
+        def open_log(self):
+            logger = logging.getLogger('dno-gia.application')
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+            state = self.state_dir
+            log_path = state / f'gia-{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}.log'
+            try:
+                state.mkdir(mode=0o700, parents=True, exist_ok=True)
+                handler = RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=2, encoding='utf-8', delay=True)
+                handler.setFormatter(logging.Formatter('%(asctime)s  %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+                logger.addHandler(handler)
+            except OSError:
+                log_path = None
+            return logger, log_path
+
+        def log_tail(self, complete=False):
+            if not self.log_path:
+                return ''
+            def order(path):
+                name, _, rotation = path.name.partition('.log')
+                return name, -int(rotation[1:] or 0)
+
+            files = sorted(self.log_path.parent.glob('gia-*.log'), reverse=True)[:6]
+            retained = [log for base in files for log in (base, Path(str(base) + '.1'), Path(str(base) + '.2')) if log.is_file()]
+            result = []
+            for path in sorted(retained, key=order):
+                try:
+                    with path.open('rb') as stream:
+                        if not complete:
+                            stream.seek(max(0, path.stat().st_size - 28_000))
+                        result.append(stream.read().decode('utf-8', errors='replace'))
+                except OSError:
+                    continue
+            return ''.join(result)
+
+        def save_log(self):
+            name = filedialog.asksaveasfilename(title='Сохранить журнал', initialfile=f'DNO-GIA-{datetime.now():%Y-%m-%d}.log',
+                                                defaultextension='.log', filetypes=[('Журнал', '*.log'), ('Все файлы', '*')],
+                                                parent=self.root)
+            if not name:
+                return
+            log = self.log_tail(complete=True) or self.log_widgets[-1].get('1.0', 'end-1c')
+            if self.backup_audit:
+                log += '\nЖурнал операций Btrfs (UTC)\n' + self.backup_audit
+            try:
+                Path(name).write_text(log, encoding='utf-8')
+            except OSError as error:
+                messagebox.showerror('Не удалось сохранить журнал', str(error), parent=self.root)
+            else:
+                self.status.set(f'Журнал сохранён: {Path(name).name}')
+
+        def selected(self):
+            rows = self.tree.selection()
+            return self.devices[int(rows[0])] if rows and int(rows[0]) < len(self.devices) else None
+
+        def update_buttons(self):
+            device = self.selected()
+            blocked = self.busy or self.testing_environments or self.finalizing_network
+            for button in (self.search, self.search_admin, self.backup_refresh,
+                           self.restore_internet, self.sync_clock, self.kernel_update):
+                button.configure(state='disabled' if blocked else 'normal')
+            preparing_blocked = blocked or self.pending_network
+            network_blocked = preparing_blocked or self.scanner_process or self.host_flags.get('network')
+            self.disable_internet.configure(state='disabled' if network_blocked else 'normal')
+            for button in (self.start, self.reboot):
+                button.configure(state='disabled' if preparing_blocked else 'normal')
+            self.prepare_scanner.configure(state='disabled' if blocked or self.scanner_process else 'normal')
+            has_dialog = self.environment_dialog is not None and self.environment_dialog.winfo_exists()
+            can_open_checks = self.testing_environments or (self.available_environments and (has_dialog or not blocked))
+            self.check_programming.configure(state='normal' if can_open_checks else 'disabled')
+            self.update_environment_actions()
+            can_change_backups = not blocked and self.backup_status not in {'restart', 'interrupted'}
+            selected_backup = self.selection_backup()
+            self.backup_create.configure(state='normal' if can_change_backups else 'disabled')
+            self.backup_delete.configure(state='normal' if can_change_backups and selected_backup else 'disabled')
+            self.backup_restore.configure(state='normal' if can_change_backups and selected_backup and not self.backup_problem
+                                          else 'disabled')
+            can_stop = (self.preparing and not self.stop_requested) or self.pending_network
+            self.stop_preparation.configure(state='normal' if can_stop and not self.applying_network else 'disabled')
+            for _, tree, _, _, refresh, restore in self.file_backup_tables.values():
+                refresh.configure(state='disabled' if blocked else 'normal')
+                restore.configure(state='normal' if not blocked and tree.selection() and os.geteuid() != 0 else 'disabled')
+            self.start_selected.configure(state='normal' if not preparing_blocked and self.available_manual_selection()
+                                          else 'disabled')
+            can_add = bool(device and not device.queue and not blocked)
+            self.add.configure(state='normal' if can_add else 'disabled')
+            self.as_default.configure(state='normal' if can_add else 'disabled')
+            profile = printers.recipe(device) if device else None
+            if not device:
+                detail = ''
+            elif device.queue:
+                detail = f'Очередь {device.queue} уже настроена.'
+            elif printers.scheme(device.uri) in printers.IPP:
+                detail = 'Рекомендуется IPP Everywhere. CUPS создаст постоянную очередь печати.'
+            else:
+                detail = profile.note or 'CUPS подберёт драйвер по модели и возможностям устройства.'
+                if profile.packages:
+                    detail += ' При необходимости: ' + ', '.join(profile.packages) + '.'
+            self.detail.set(detail)
+
+        def display_log(self, text):
+            for log in self.log_widgets:
+                log.configure(state='normal')
+                log.insert('end', text)
+                log.see('end')
+                log.configure(state='disabled')
+
+        def append(self, line):
+            for entry in line.strip('\n').splitlines():
+                self.logger.info('%s', entry)
+                self.display_log(f'{datetime.now():%H:%M:%S}  {entry}\n')
+
+        def execute(self, label, operation, callback, show_log=False, determinate=False, initial_percent=0):
+            if self.busy or self.finalizing_network:
+                return
+            self.busy = True
+            self.preparing = determinate
+            self.stop_requested = False
+            self.completed_percent = initial_percent
+            self.status.set(label)
+            self.progress.configure(mode='determinate' if determinate else 'indeterminate', value=initial_percent)
+            self.progress_percent.set(f'{initial_percent} %' if determinate else '')
+            self.current_task.set('Ожидание запуска' if determinate else '')
+            if not determinate:
+                self.progress.start(14)
+            self.update_buttons()
+            self.append(f'\n{label}\n')
+            if show_log:
+                self.tabs.select(self.log_tab)
+
+            def work():
+                try:
+                    result = operation()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    self.post_event(('error', str(exc)))
+                else:
+                    self.post_event(('done', callback, result))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def post_event(self, event):
+            with self.events_lock:
+                if self.events_writer is None:
+                    return
+                self.events.put(event)
+                try:
+                    os.write(self.events_writer, b'\0')
+                except BlockingIOError:
+                    pass  # An existing notification already makes the pipe readable.
+
+        def close_events(self, event):
+            if event.widget is self.root:
+                with self.events_lock:
+                    self.root.deletefilehandler(self.events_reader)
+                    os.close(self.events_reader)
+                    os.close(self.events_writer)
+                    self.events_writer = None
+
+        def dispatch_events(self, reader, _mask):
+            # On МОС, Tk can receive file events even when a backwards clock step delays its timers.
+            # Suspend dispatch during modal dialogs to keep another callback from consuming the same queue.
+            self.root.deletefilehandler(reader)
+            try:
+                while os.read(reader, 4096):
+                    pass
+            except BlockingIOError:
+                pass
+            try:
+                self.poll()
+            finally:
+                if self.events_writer is not None:
+                    self.root.createfilehandler(reader, tk.READABLE, self.dispatch_events)
+
+        def poll(self):
+            while True:
+                try:
+                    kind, *values = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == 'log':
+                    self.append(values[0])
+                    continue
+                if kind == 'progress':
+                    completed, total, task = values
+                    self.completed_percent = completed * 100 // total
+                    self.progress.configure(value=self.completed_percent)
+                    self.progress_percent.set(f'{self.completed_percent} %')
+                    self.current_task.set(task)
+                    continue
+                if kind.startswith('check-'):
+                    self.update_diagnostics(kind, *values)
+                    continue
+                if kind == 'app-update-result':
+                    self.show_update_result(*values)
+                    continue
+                if kind == 'scanner-done':
+                    self.scanner_process = None
+                    self.update_buttons()
+                    self.check_readiness()
+                    continue
+                self.busy = False
+                if self.preparing:
+                    self.current_task.set('')
+                else:
+                    self.progress.stop()
+                    self.progress.configure(mode='determinate', value=0)
+                self.preparing = False
+                if kind == 'error':
+                    self.applying_network = False
+                    self.status.set('Операция завершилась с ошибкой. Подробности в журнале.')
+                    self.append(values[0] + '\n')
+                    messagebox.showerror('Ошибка', values[0], parent=self.root)
+                else:
+                    callback, result = values
+                    callback(result)
+                if self.pending_network and not self.busy:
+                    self.show_pending_network_progress()
+                self.update_buttons()
+                self.highlight_section()
+
+        def check_readiness(self):
+            if self.checking:
+                self.check_pending = True
+                return
+            self.checking = True
+            self.check_again.state(['disabled'])
+            self.check_results.clear()
+            self.update_readiness_labels()
+            self.append('Проверка готовности к экзаменам…')
+
+            def work():
+                def check(key, operation):
+                    self.post_event(('check-result', key, diagnostics.attempt(operation)))
+
+                try:
+                    host = backup_session.request({'action': 'host-state'}) if backup_session else setup_actions.host_state()
+                    self.post_event(('check-host', host))
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                    self.post_event(('log', f'Настройки компьютера: {error}'))
+                try:
+                    check('time', setup_actions.time_synchronized)
+                    check('internet', diagnostics.internet)
+                    check('printer', diagnostics.configured_printer)
+                    check('power', diagnostics.power_saving)
+                    try:
+                        installed, satisfied = diagnostics.inventory()
+                    except (RuntimeError, OSError, ImportError, subprocess.SubprocessError) as error:
+                        self.post_event(('log', f'Пакеты: {error}.\n'))
+                        self.post_event(('check-inventory', None, {}))
+                    else:
+                        self.post_event(('check-inventory', satisfied, installed))
+                    check('repos', diagnostics.repositories)
+                    check('scanner', scanner.status)
+                finally:
+                    self.post_event(('check-done',))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def update_diagnostics(self, kind, *values):
+            if kind == 'check-done':
+                self.checking = False
+                if self.closing.is_set() and not self.testing_environments:
+                    self.root.after_idle(self.root.destroy)
+                    return
+                self.check_again.state(['!disabled'])
+                if self.check_pending:
+                    self.check_pending = False
+                    self.check_readiness()
+                elif self.finalizing_network:
+                    self.apply_final_network()
+            elif kind == 'check-inventory':
+                self.satisfied_packages, installed = values
+                satisfied = self.satisfied_packages or set()
+                versions = {name: tuple(sorted(pkg.spec() for package in packages for pkg in installed.get(package, [])))
+                            for name, packages in diagnostics.TEST_PACKAGES.items() if all(p in satisfied for p in packages)}
+                for name in tuple(self.environment_results):
+                    if name not in versions or self.environment_versions.get(name) != versions[name]:
+                        self.environment_results.pop(name)
+                for name, version in versions.items():
+                    record = self.environment_history.get(name)
+                    if (record and record.versions == version and name not in self.environment_results
+                            and name not in self.testing_environment_names):
+                        self.environment_results[name] = record.state, record.detail
+                for name, version in list(self.opened_environments.items()):
+                    if version != versions.get(name):
+                        self.opened_environments.pop(name)
+                self.available_environments = set(versions)
+                self.environment_versions = versions
+            elif kind == 'check-host':
+                self.host_flags = values[0]
+                for action, flag in CONDITIONAL_ACTIONS.items():
+                    if self.host_flags.get(flag):
+                        self.option_buttons[action].pack(anchor='w', pady=2)
+                    else:
+                        self.option_buttons[action].pack_forget()
+            elif kind == 'check-env-done':
+                cancelled = values[0]
+                self.testing_environments = False
+                if cancelled:
+                    for name in self.testing_environment_names:
+                        record = self.environment_history.get(name)
+                        if record and record.versions == self.environment_versions.get(name):
+                            self.environment_results.setdefault(name, (record.state, record.detail))
+                self.testing_environment_names.clear()
+                if self.environment_updates:
+                    try:
+                        ide_checks.save_history(self.environment_history_path, self.environment_updates)
+                    except (OSError, ValueError) as error:
+                        self.append(f'Не удалось сохранить историю проверки сред: {error}')
+                    else:
+                        self.environment_updates.clear()
+                if self.closing.is_set() and not self.checking:
+                    self.root.after_idle(self.root.destroy)
+                    return
+                status = 'Проверка остановлена.' if cancelled else 'Проверка завершена.'
+                self.environment_status.set(status)
+                if cancelled:
+                    self.append(status)
+            else:
+                key, result = values[:2]
+                if kind == 'check-env':
+                    if self.environment_versions.get(key) != values[2]:
+                        return
+                    self.environment_results[key] = result
+                    state, detail = result
+                    if state is not None:
+                        record = ide_checks.EnvironmentResult(values[2], datetime.now().astimezone(), state, detail)
+                        self.environment_history[key] = record
+                        self.environment_updates[key] = record
+                    if result[0] is True:
+                        self.opened_environments.pop(key, None)
+                else:
+                    self.check_results[key] = result
+                if key == 'internet' and not self.startup_update_checked:
+                    self.startup_update_checked = True
+                    if result[0] is True:
+                        self.check_for_update(automatic=True)
+                if key == 'scanner':
+                    self.scanner_summary.configure(text=result[1])
+                names = {'internet': 'Интернет', 'repos': 'Репозитории МОС', 'printer': 'Принтер',
+                         'power': 'Энергосбережение', 'scanner': 'Сканеры'}
+                self.append(f'{names.get(key, key)}: {result[1]}')
+            self.update_readiness_labels()
+            self.update_environment_rows()
+            self.update_buttons()
+
+        def open_environment_checks(self):
+            if self.environment_dialog is None or not self.environment_dialog.winfo_exists():
+                self.environment_dialog = tk.Toplevel(self.root)
+                self.environment_dialog.title('Проверка сред программирования')
+                self.environment_dialog.protocol('WM_DELETE_WINDOW', self.environment_dialog.withdraw)
+                width = min(910, self.root.winfo_screenwidth() - 32)
+                height = min(585, self.root.winfo_screenheight() - 96)
+                self.environment_dialog.geometry(f'{width}x{height}')
+                panel = ttk.Frame(self.environment_dialog, padding=12)
+                panel.pack(fill='both', expand=True)
+                ttk.Label(panel, text='Проверка сред программирования', style='Title.TLabel').pack(anchor='w', pady=(0, 5))
+                self.environment_count = ttk.Label(panel)
+                self.environment_count.pack(anchor='w', pady=(0, 3))
+                self.environment_totals = ttk.Label(panel, style='Muted.TLabel', wraplength=width - 32)
+                self.environment_totals.pack(anchor='w', pady=(0, 9))
+                panel.bind('<Configure>', lambda event: self.environment_totals.configure(wraplength=max(1, event.width - 28)))
+                controls = ttk.Frame(panel)
+                controls.pack(side='bottom', fill='x', pady=(5, 0))
+                self.environment_status = tk.StringVar(value='Нажмите «Начать проверку».')
+                ttk.Label(panel, textvariable=self.environment_status, style='Muted.TLabel').pack(
+                    side='bottom', anchor='w', pady=(7, 0))
+                table = ttk.Frame(panel)
+                table.pack(fill='both', expand=True)
+                self.environment_table = ttk.Treeview(table, columns=('name', 'state', 'detail'), show='headings',
+                                                      selectmode='browse', style='Environment.Treeview')
+                self.environment_table_font = font.Font(font=ttk.Style().lookup('Environment.Treeview', 'font'))
+                for tag, _, background, foreground, _ in environment_colors.values():
+                    self.environment_table.tag_configure(tag, background=background, foreground=foreground)
+                self.environment_table.bind('<<TreeviewSelect>>', lambda _event: self.update_environment_actions())
+                for key, title, width in (('name', 'Среда или инструмент', 215), ('state', 'Заключение', 150),
+                                          ('detail', 'Подробности', 480)):
+                    self.environment_table.heading(key, text=title)
+                    self.environment_table.column(key, width=width, stretch=key == 'detail', minwidth=width)
+                scrollbar = ttk.Scrollbar(table, orient='vertical', command=self.environment_table.yview)
+                horizontal = ttk.Scrollbar(table, orient='horizontal', command=self.environment_table.xview)
+                horizontal.pack(side='bottom', fill='x')
+                scrollbar.pack(side='right', fill='y')
+                self.environment_table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+                self.environment_table.pack(side='left', fill='both', expand=True)
+                self.open_environment_button = ttk.Button(controls, text='Открыть программу', command=self.open_environment)
+                self.open_environment_button.grid(row=1, column=0, padx=(0, 7), pady=(5, 0), sticky='w')
+                self.open_environment_button.grid_remove()
+                self.recheck_environment_button = ttk.Button(controls, text='Перепроверить программу',
+                                                             command=self.recheck_environment)
+                self.recheck_environment_button.grid(row=1, column=1, pady=(5, 0), sticky='w')
+                self.recheck_environment_button.grid_remove()
+                self.check_all_environments = ttk.Button(controls, text='Начать проверку', command=self.check_environments,
+                                                         style='Action.TButton')
+                self.check_all_environments.grid(row=0, column=0, padx=(0, 7), sticky='w')
+                self.stop_environment_button = ttk.Button(controls, text='Остановить проверку', command=self.stop_environment_checks)
+                self.stop_environment_button.grid(row=0, column=1, sticky='w')
+                self.update_environment_rows()
+            self.environment_dialog.deiconify()
+            self.environment_dialog.lift()
+
+        def check_environments(self, only=None):
+            if self.testing_environments or self.busy or self.finalizing_network:
+                return
+            names = [name for name in diagnostics.TEST_PACKAGES
+                     if name in self.available_environments and (only is None or name == only)]
+            if not names:
+                return
+            self.open_environment_checks()
+            self.environment_status.set(f'Проверяется {only}…' if only else 'Выполняются проверки установленных сред…')
+            self.environment_cancel.clear()
+            self.testing_environments = True
+            self.testing_environment_names = set(names)
+            versions = self.environment_versions.copy()
+            for name in names:
+                self.environment_results.pop(name, None)
+            self.update_environment_rows()
+            self.update_readiness_labels()
+            self.update_buttons()
+
+            def cancelled():
+                return self.environment_cancel.is_set() or self.closing.is_set()
+
+            def work():
+                def report(name, state, detail):
+                    self.post_event(('check-env', name, (state, detail), versions[name]))
+                try:
+                    ide_checks.run_checks(names, report, cancelled)
+                except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    self.post_event(('log', f'Проверка сред: {error}'))
+                finally:
+                    self.post_event(('check-env-done', cancelled()))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def stop_environment_checks(self):
+            if self.testing_environments and not self.environment_cancel.is_set():
+                self.environment_cancel.set()
+                self.environment_status.set('Остановка проверки…')
+                self.update_environment_actions()
+
+        def selected_environment(self):
+            selected = self.environment_table.selection()
+            return selected[0] if selected else None
+
+        def update_environment_actions(self):
+            if self.environment_dialog is None or not self.environment_dialog.winfo_exists():
+                return
+            name = self.selected_environment()
+            state = self.environment_results.get(name, (None, ''))[0]
+            status_colors = environment_colors.get(state)
+            ttk.Style(self.root).map('Environment.Treeview',
+                                      background=[('selected', status_colors[4] if status_colors else colors['selected'])],
+                                      foreground=[('selected', status_colors[3] if status_colors else colors['text'])])
+            available = name in self.available_environments
+            opened = available and self.opened_environments.get(name) == self.environment_versions[name]
+            blocked = self.busy or self.finalizing_network
+            can_check_all = self.available_environments and not (blocked or self.testing_environments)
+            self.check_all_environments.configure(state='normal' if can_check_all else 'disabled')
+            can_stop = self.testing_environments and not self.environment_cancel.is_set()
+            self.stop_environment_button.configure(state='normal' if can_stop else 'disabled')
+            actions = ((self.open_environment_button, available and state == ide_checks.NEEDS_FIRST_RUN, blocked),
+                       (self.recheck_environment_button, opened and state is not True, blocked or self.testing_environments))
+            for button, visible, disabled in actions:
+                (button.grid if visible else button.grid_remove)()
+                button.configure(state='disabled' if disabled else 'normal')
+
+        def open_environment(self):
+            name = self.selected_environment()
+            if (self.busy or self.finalizing_network or name not in self.available_environments
+                    or self.environment_results.get(name, (None, ''))[0] != ide_checks.NEEDS_FIRST_RUN):
+                return
+            try:
+                command = ide_checks.launch_command(name)
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+            except (OSError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+                messagebox.showerror('Не удалось открыть программу', str(error), parent=self.environment_dialog)
+                return
+            threading.Thread(target=process.wait, daemon=True).start()
+            self.opened_environments[name] = self.environment_versions[name]
+            self.environment_status.set(f'Завершите первый запуск {name}, затем перепроверьте программу.')
+            self.update_environment_actions()
+
+        def recheck_environment(self):
+            name = self.selected_environment()
+            if name in self.opened_environments:
+                self.check_environments(only=name)
+
+        def update_environment_rows(self):
+            if self.environment_dialog is None or not self.environment_dialog.winfo_exists():
+                return
+            table = self.environment_table
+            states = [self.environment_results.get(name, (None, ''))[0] for name in self.available_environments]
+            passed = sum(state is True for state in states)
+            failed = sum(state is False for state in states)
+            first_runs = states.count(ide_checks.NEEDS_FIRST_RUN)
+            waiting = states.count(None)
+            self.environment_count.configure(text=f'Проверено {passed + failed} из {len(states)} установленных сред и инструментов')
+            self.environment_totals.configure(text=f'Успешно — {passed}   Ошибки — {failed}   '
+                                                   f'Нужен первый запуск — {first_runs}   Ожидают результата — {waiting}')
+            first_run = None
+            detail_width = 480
+            for name, packages in diagnostics.TEST_PACKAGES.items():
+                waiting = name in self.testing_environment_names
+                state, detail = self.environment_results.get(name, (None, 'Ожидает результата.' if waiting else 'Проверка ещё не запущена.'))
+                caption, tags = ('Проверяется…' if waiting else 'Не проверено'), ()
+                if name not in self.available_environments:
+                    caption, detail = 'Не установлено', ', '.join(pkg for pkg in packages if pkg not in (self.satisfied_packages or set()))
+                elif state in environment_colors:
+                    tag, caption, *_ = environment_colors[state]
+                    tags = (tag,)
+                    if first_run is None and state == ide_checks.NEEDS_FIRST_RUN:
+                        first_run = name
+                columns = (name, caption, detail)
+                detail_width = max(detail_width, self.environment_table_font.measure(detail) + 22)
+                if table.exists(name):
+                    table.item(name, values=columns, tags=tags)
+                else:
+                    table.insert('', 'end', iid=name, values=columns, tags=tags)
+            if table.column('detail', 'minwidth') != detail_width:
+                table.column('detail', minwidth=detail_width, width=detail_width)
+            if first_run and not table.selection():
+                table.selection_set(first_run)
+                table.see(first_run)
+            self.update_environment_actions()
+
+        def readiness_results(self):
+            waiting = (None, 'Проверка не завершена.')
+            return diagnostics.exam_results(self.satisfied_packages, self.check_results.get('printer', waiting),
+                                            self.check_results.get('power', waiting), self.environment_results)
+
+        def update_environment_history_label(self):
+            records = [record for name, record in self.environment_history.items()
+                       if self.environment_versions.get(name) == record.versions]
+            if records:
+                last = max(record.checked_at for record in records).astimezone()
+                self.environment_last_check.configure(text=f'Последняя проверка сред — {last:%d.%m.%Y %H:%M}')
+            else:
+                self.environment_last_check.configure(text='Проверка сред ещё не выполнялась для установленных версий')
+            today = datetime.now().date()
+            overdue = sum(record.outdated(today) for record in records)
+            if overdue:
+                scope = 'Некоторые среды' if overdue < len(records) else 'Среды'
+                self.environment_reminder.configure(
+                    text=f'{scope} проверялись больше месяца назад. Рекомендуется проверить их ещё раз.')
+            (self.environment_reminder.grid if overdue else self.environment_reminder.grid_remove)()
+
+        def update_readiness_labels(self):
+            styles = {True: 'CardGood.TLabel', False: 'CardBad.TLabel', None: 'CardMuted.TLabel'}
+            for key, label in self.network_labels.items():
+                outcome, _ = self.check_results.get(key, (None, ''))
+                phrases = {'internet': {True: '✓ Есть', False: '✗ Нет доступа', None: 'Не подтверждён'},
+                           'repos': {True: '✓ В порядке', False: '✗ Есть проблемы', None: 'Требуется проверка'},
+                           'time': {True: '✓ Синхронизировано', False: '✗ Не синхронизировано', None: 'Не подтверждено'}}
+                text = phrases[key][outcome] if key in self.check_results or not self.checking else 'Проверяется…'
+                if key == 'internet' and self.host_flags.get('network'):
+                    text += '\nСеть ограничена'
+                label.configure(text=text, style=styles[outcome], wraplength=0 if key == 'time' and outcome is True else 137)
+            restricted = self.host_flags.get('network')
+            (self.disable_internet.grid_remove if restricted else self.disable_internet.grid)()
+            (self.restore_internet.grid if restricted else self.restore_internet.grid_remove)()
+            (self.sync_clock.grid if self.check_results.get('time', (None,))[0] is False else self.sync_clock.grid_remove)()
+            def update(label, outcome, pending):
+                pill = {True: 'ReadyGood.TLabel', False: 'ReadyBad.TLabel', None: 'ReadyPending.TLabel'}
+                label.configure(text={True: '✓ Готово', False: '✗ Не готово', None: pending}[outcome], style=pill[outcome])
+
+            remaining = []
+            for name, checks in self.readiness_results().items():
+                states = [state for state, _ in checks.station]
+                station = False if False in states else None if None in states else True
+                equipment = checks.equipment[0]
+                update(self.exam_labels[name][0], station, 'Проверяется…' if self.checking else 'Нужна проверка')
+                if name in ('КОГЭ', 'КЕГЭ'):
+                    pending = 'Проверяется…' if self.testing_environments or self.checking else 'Нужна проверка сред'
+                else:
+                    pending = 'Проверяется…' if self.checking else 'Нужна проверка'
+                update(self.exam_labels[name][1], equipment, pending)
+                if station is True and equipment is True and any(state is not True for state, _ in checks.additional):
+                    remaining.append(name)
+            if remaining:
+                self.readiness_remaining.configure(text=f'{", ".join(remaining)} — см. остальные требования в подробностях.')
+            (self.readiness_remaining.grid if remaining else self.readiness_remaining.grid_remove)()
+            self.update_environment_history_label()
+
+        def show_check_details(self):
+            lines = []
+            for key, title in (('internet', 'Интернет'), ('repos', 'Репозитории МОС'), ('time', 'Время'), ('scanner', 'Сканеры')):
+                lines.extend((title, self.check_results.get(key, (None, 'Проверка не завершена.'))[1], ''))
+            for exam, checks in self.readiness_results().items():
+                lines.extend((exam, *(('✓ ' if state else '✗ ' if state is False else '— ') + detail
+                                      for state, detail in checks.checks), ''))
+            if self.environment_results:
+                lines.extend(('Среды программирования', *(f'{name}: {detail}' for name, (_, detail) in self.environment_results.items())))
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Результаты проверки готовности')
+            width = min(700, self.root.winfo_screenwidth() - 32)
+            height = min(580, self.root.winfo_screenheight() - 96)
+            dialog.geometry(f'{width}x{height}')
+            panel = ttk.Frame(dialog, padding=10)
+            panel.pack(fill='both', expand=True)
+            text = tk.Text(panel, wrap='word', background=colors['field'], foreground=colors['text'], padx=9, pady=8)
+            scrollbar = ttk.Scrollbar(panel, orient='vertical', command=text.yview)
+            text.configure(yscrollcommand=scrollbar.set)
+            text.pack(side='left', fill='both', expand=True)
+            scrollbar.pack(side='right', fill='y')
+            text.insert('1.0', '\n'.join(lines))
+            text.configure(state='disabled')
+
+        def refresh(self, privileged=False, offer=False):
+            def scan():
+                if not privileged:
+                    return printers.discover()
+                if backup_session:
+                    data = backup_session.request({'action': 'discover'})
+                else:
+                    args, env = admin_command('app', 'discover')
+                    result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                            encoding='utf-8', errors='replace')
+                    if result.returncode:
+                        raise RuntimeError(result.stderr.strip() or 'Расширенный поиск не выполнен.')
+                    data = json.loads(result.stdout)
+                return [printers.Device(**row) for row in data['devices']], data['warnings']
+
+            def done(result):
+                self.show_devices(result)
+                if offer and sum(not device.queue for device in self.devices) == 1:
+                    self.add_printer()
+
+            self.execute('Поиск принтеров…', scan, done)
+
+        def show_devices(self, result):
+            self.devices, warnings = result
+            self.tree.delete(*self.tree.get_children())
+            for index, device in enumerate(self.devices):
+                link = 'USB / IPP' if device.usb and printers.scheme(device.uri) in printers.IPP else 'USB' if device.usb else 'Сеть'
+                self.tree.insert('', 'end', iid=str(index), values=(device.name, link, device.queue or 'Доступна настройка'))
+            pending = [i for i, device in enumerate(self.devices) if not device.queue]
+            self.tabs.tab(self.printers_tab, text=f'Принтеры ({len(pending)} к настройке)' if pending else 'Принтеры')
+            self.nav_buttons[str(self.printers_tab)].configure(text=f'Принтеры  ·  {len(pending)}' if pending else 'Принтеры')
+            if self.devices:
+                self.tree.selection_set(str(pending[0] if pending else 0))
+            self.summary.set(f'Найдено устройств: {len(self.devices)}. Требуют настройки: {len(pending)}.' if self.devices
+                             else 'Принтеры не обнаружены. Подключите устройство и обновите список или запустите полный поиск.')
+            self.status.set('Поиск завершён' + (' с предупреждениями' if warnings else ''))
+            for warning in warnings:
+                self.append(warning + '\n')
+
+        def stream(self, kind, *params):
+            preparation = kind == 'app' and params and params[0] == 'prepare'
+
+            def started(cancel):
+                with self.preparation_lock:
+                    self.preparation_cancel = cancel
+                    if self.stop_requested:
+                        self.send_stop_command()
+
+            def receive(line):
+                if preparation and line.startswith(PREPARATION_PROGRESS):
+                    try:
+                        completed, total, task = json.loads(line[len(PREPARATION_PROGRESS):])
+                        if (type(completed) is int and type(total) is int and 0 <= completed <= total
+                                and total > 0 and isinstance(task, str)):
+                            self.post_event(('progress', completed, total, task))
+                            return
+                    except (ValueError, TypeError):
+                        pass
+                self.post_event(('log', line))
+
+            try:
+                if backup_session and kind == 'app':
+                    action, *payload = params
+                    return backup_session.stream(action, payload[0] if payload else '', receive, started)
+                args, env = admin_command(kind, *params)
+                return stream_admin_process(args, env, preparation, receive, started)
+            finally:
+                if preparation:
+                    with self.preparation_lock:
+                        self.preparation_cancel = None
+
+        def send_stop_command(self):
+            if self.preparation_cancel:
+                try:
+                    self.preparation_cancel()
+                except RuntimeError as error:
+                    self.post_event(('log', str(error)))
+
+        def request_preparation_stop(self):
+            if self.pending_network:
+                self.cancel_final_network()
+                return
+            with self.preparation_lock:
+                self.stop_requested = True
+                self.send_stop_command()
+            self.status.set('Остановка после текущей задачи…')
+            self.append('Запрошена остановка подготовки после текущей задачи.')
+            self.update_buttons()
+
+        def prepare(self, full=False):
+            if self.busy or self.testing_environments or self.pending_network:
+                return
+            current_user = target_user or (pwd.getpwuid(os.getuid()).pw_name if os.getuid() != 0 else preparation_user(None))
+            if full:
+                rename = messagebox.askyesnocancel(
+                    'Имя ПК и machine-id', 'Переименовать компьютер и сменить machine-id?\n\n'
+                    'Новое имя будет сгенерировано автоматически. Для применения machine-id нужна перезагрузка.',
+                    parent=self.root)
+                if rename is None:
+                    return
+                use_exam_user = messagebox.askyesnocancel(
+                    'Учётная запись для подготовки', 'Подготовить локальную учётную запись Examen с группой wheel и автовходом?\n\n'
+                    'Да — настроить Examen и применить к ней пользовательские настройки.\n'
+                    'Нет — применить настройки к активному пользователю.', parent=self.root)
+                if use_exam_user is None:
+                    return
+                if not use_exam_user and not current_user:
+                    try:
+                        current_user = setup_actions.active_graphical_user()
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                        self.append(f'Не удалось определить активного пользователя: {error}')
+                    if not current_user:
+                        messagebox.showerror('Учётная запись для подготовки',
+                                             'Активный графический пользователь не найден. Выберите Examen или укажите --user.',
+                                             parent=self.root)
+                        return
+                selected = [key for key in PREPARATION_ACTIONS
+                            if (key != 'machine-id' or rename) and (key != 'exam-user' or use_exam_user)
+                            and (key not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[key]))]
+            else:
+                selected = self.available_manual_selection()
+            configuration_user = setup_actions.EXAM_USER if 'exam-user' in selected else current_user
+            selected.sort(key=lambda key: key == 'network-disable')
+            defer_network = 'network-disable' in selected
+            title = 'Полная подготовка' if full else 'Выбранные действия'
+            prompt = 'Сначала будет создана резервная копия Btrfs системы и /home.'
+            if full:
+                prompt += f'\n\nПолная подготовка включает {len(selected)} действий. Их список есть в разделе «Ручная настройка».'
+            else:
+                prompt += '\n\n' + '\n'.join(f'• {PREPARATION_ACTIONS[key]}' for key in selected[:7])
+                if len(selected) > 7:
+                    prompt += f'\n• И ещё действий: {len(selected) - 7}'
+            if configuration_user:
+                prompt += f'\n\nПользовательские настройки будут применены к учётной записи {configuration_user}.'
+            elif 'power-saving' in selected and os.geteuid() == 0:
+                prompt += '\n\nДля настройки KDE при запуске от root укажите обычного пользователя через --user.'
+            if 'exam-user' in selected:
+                prompt += '\n\nДля Examen будет установлен пароль и включён автоматический вход в KDE Plasma.'
+            if 'disable-mos-appstore' in selected:
+                prompt += '\n\nКоманда setup-gia-9 удалит пакет магазина приложений МОС.'
+            if full:
+                prompt += '\n\nПосле основных действий можно сразу настроить принтер и сканер.'
+            if defer_network:
+                prompt += '\n\nОграничение сети применяется последним, после проверки готовности.'
+            if not selected or not messagebox.askokcancel(title, prompt, parent=self.root):
+                return
+            payload = json.dumps({'steps': selected, 'user': configuration_user, 'allow_stop': True,
+                                  'defer_network': defer_network})
+            self.backups_requested = False
+            if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
+                self.peripherals_dialog.destroy()
+
+            def done(code):
+                percent = self.completed_percent
+                if code == 3:
+                    self.status.set(f'{title} — не удалось подготовить Examen. Подробности в журнале.')
+                    return
+                if defer_network and code in (0, 1, 2) and 0 < percent < 100 and not self.stop_requested:
+                    self.pending_network = title, code, percent, configuration_user
+                    if full:
+                        self.status.set('Настройте оборудование или завершите подготовку.')
+                        self.offer_peripherals()
+                    else:
+                        self.finish_preparation_network()
+                    return
+                self.action_done(title, code)
+                if code in (0, 2) or (code == 1 and percent == 100):
+                    if full:
+                        self.offer_peripherals(lambda: self.offer_restart(code))
+                    else:
+                        self.offer_restart(code)
+
+            self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload),
+                         done, True, determinate=True)
+
+        def offer_peripherals(self, on_close=None):
+            dialog = self.peripherals_dialog = tk.Toplevel(self.root)
+            dialog.title('Настройка оборудования для ГИА')
+            dialog.transient(self.root)
+            panel = ttk.Frame(dialog, padding=14)
+            panel.pack(fill='both', expand=True)
+            ttk.Label(panel, text='Подключите принтер и сканер, которые будут использоваться на экзамене.',
+                      wraplength=420).pack(anchor='w', pady=(0, 9))
+
+            def printer():
+                if not self.busy and not self.testing_environments:
+                    self.tabs.select(self.printers_tab)
+                    self.refresh(offer=True)
+                    self.root.lift()
+
+            ttk.Button(panel, text='Настроить принтер', command=printer).pack(fill='x', pady=3)
+            ttk.Button(panel, text='Подготовить сканер для ГИА', command=self.open_scanner).pack(fill='x', pady=3)
+            if self.pending_network:
+                ttk.Label(panel, text='Завершение подготовки запустит проверку готовности, затем отключит сеть, включая Ethernet.',
+                          wraplength=420, style='Muted.TLabel').pack(anchor='w', pady=(7, 0))
+                ttk.Button(panel, text='Завершить подготовку', command=self.finish_preparation_network,
+                           style='Action.TButton').pack(fill='x', pady=(7, 0))
+                ttk.Button(panel, text='Пропустить отключение', command=self.skip_final_network).pack(fill='x', pady=(5, 0))
+                dialog.protocol('WM_DELETE_WINDOW', self.skip_final_network)
+            else:
+                def close():
+                    dialog.destroy()
+                    if on_close:
+                        on_close()
+
+                ttk.Button(panel, text='Закрыть', command=close).pack(anchor='e', pady=(7, 0))
+                dialog.protocol('WM_DELETE_WINDOW', close)
+
+        def cancel_final_network(self):
+            self.pending_network = None
+            self.finalizing_network = False
+            self.current_task.set('')
+            if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
+                self.peripherals_dialog.destroy()
+            note = 'Отключение сети пропущено по запросу пользователя.'
+            self.status.set(note)
+            self.append(note)
+            self.update_buttons()
+
+        def skip_final_network(self):
+            if not self.pending_network:
+                return
+            if self.busy or self.testing_environments or self.scanner_process:
+                messagebox.showinfo('Завершение подготовки', 'Дождитесь завершения настройки оборудования.',
+                                    parent=self.peripherals_dialog)
+                return
+            title, code, _, _ = self.pending_network
+            self.cancel_final_network()
+            self.show_preparation_complete()
+            self.action_done(title, code, refresh_checks=False)
+            self.status.set(self.status.get() + ' Отключение сети пропущено.')
+            self.offer_restart(code)
+
+        def show_preparation_complete(self):
+            self.completed_percent = 100
+            self.progress.configure(mode='determinate', value=100)
+            self.progress_percent.set('100 %')
+
+        def finish_preparation_network(self):
+            if self.busy or self.testing_environments or self.scanner_process:
+                messagebox.showinfo('Завершение подготовки', 'Дождитесь завершения настройки оборудования.',
+                                    parent=self.peripherals_dialog or self.root)
+                return
+            if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
+                self.peripherals_dialog.destroy()
+            self.finalizing_network = True
+            self.status.set('Проверка готовности перед отключением сети…')
+            self.show_pending_network_progress()
+            self.update_buttons()
+            self.check_readiness()
+
+        def show_pending_network_progress(self):
+            percent = self.pending_network[2]
+            self.progress.configure(mode='determinate', value=percent)
+            self.progress_percent.set(f'{percent} %')
+            task = 'Проверка готовности' if self.finalizing_network else 'Ожидается заключительный шаг'
+            self.current_task.set(task)
+
+        def request_network_disable(self):
+            if not self.disable_internet.instate(['!disabled']):
+                return
+            if not messagebox.askokcancel('Отключить интернет', 'Будут отключены Wi-Fi и проводная сеть. Продолжить?',
+                                          parent=self.root):
+                return
+            self.finalizing_network = True
+            self.status.set('Проверка готовности перед отключением сети…')
+            self.update_buttons()
+            self.check_readiness()
+
+        def apply_final_network(self):
+            preparation = self.pending_network
+            self.pending_network = None
+            self.finalizing_network = False
+            self.applying_network = True
+            payload = json.dumps({'user': preparation[3] if preparation else target_user})
+
+            def done(network_code):
+                self.applying_network = False
+                if network_code == 0:
+                    self.host_flags['network'] = True
+                    self.check_results['internet'] = None, 'После ограничения сети доступ не проверялся.'
+                    self.update_readiness_labels()
+                if preparation:
+                    title, code, _, _ = preparation
+                    self.show_preparation_complete()
+                    result = code if network_code == 0 else 1
+                    self.action_done(title, result, refresh_checks=False)
+                    self.offer_restart(result)
+                elif network_code == 0:
+                    self.status.set('Интернет отключён.')
+                else:
+                    self.action_done('Отключение интернета', network_code, refresh_checks=False)
+
+            label = 'Заключительный шаг — отключение сети…' if preparation else 'Отключение интернета…'
+            self.execute(label,
+                         lambda: self.stream('app', 'network-final', payload), done, show_log=bool(preparation),
+                         determinate=bool(preparation), initial_percent=preparation[2] if preparation else 0)
+            if preparation:
+                self.current_task.set(PREPARATION_ACTIONS['network-disable'])
+
+        def check_scanners(self):
+            def done(result):
+                self.update_diagnostics('check-result', 'scanner', result)
+                self.status.set('Поиск сканеров завершён.')
+
+            self.execute('Поиск сканеров…', scanner.status, done)
+
+        def open_scanner(self):
+            if self.busy or self.testing_environments or self.scanner_process:
+                return
+            try:
+                process = self.scanner_process = subprocess.Popen([scanner.LAUNCHER], stdin=subprocess.DEVNULL)
+            except OSError as error:
+                messagebox.showerror('Подготовка сканера', str(error), parent=self.root)
+                return
+            self.append('Открыта утилита mos-scanner-prepare.')
+            self.update_buttons()
+
+            def watch():
+                process.wait()
+                self.post_event(('scanner-done',))
+
+            threading.Thread(target=watch, daemon=True).start()
+
+        def action_done(self, label, code, refresh_checks=True):
+            if code == 0:
+                self.status.set(f'{label} — готово.')
+            elif code == 2:
+                self.status.set(f'{label} — есть предупреждения. Подробности в журнале.')
+            elif code == 130:
+                self.status.set(f'{label} — остановлено.')
+            else:
+                self.status.set(f'{label} — ошибка или отмена, код {code}. Подробности в журнале.')
+            if refresh_checks and code in (0, 1, 2, 130):
+                self.check_readiness()
+
+        def restore_network(self):
+            if not messagebox.askokcancel('Включить интернет', 'Восстановить настройки сети, сохранённые перед её отключением?',
+                                          parent=self.root):
+                return
+
+            def restore():
+                code = self.stream('app', 'network-restore')
+                access = diagnostics.attempt(diagnostics.internet) if code == 0 else None
+                return code, access
+
+            def done(result):
+                code, access = result
+                self.action_done('Восстановление сети', code)
+                if access is not None:
+                    self.host_flags['network'] = False
+                    self.update_diagnostics('check-result', 'internet', access)
+                    message = ('Доступ к интернету восстановлен.' if access[0] is True else
+                               'Настройки сети восстановлены. Доступ к интернету пока не подтверждён.')
+                    self.status.set(message)
+                    messagebox.showinfo('Восстановление интернета', message, parent=self.root)
+
+            self.execute('Восстановление сети…', restore, done, True)
+
+        def synchronize_now(self):
+            def done(code):
+                if code == setup_actions.TIME_OFFLINE:
+                    message = setup_actions.TIME_OFFLINE_MESSAGE
+                    self.check_results['internet'] = False, message
+                    self.update_readiness_labels()
+                    self.status.set(message)
+                    messagebox.showinfo('Синхронизация времени', message, parent=self.root)
+                else:
+                    self.action_done('Синхронизация времени', code)
+
+            self.execute('Синхронизация времени…', lambda: self.stream('app', 'sync-clock'),
+                         done, True)
+
+        def choose_kernel(self):
+            def query():
+                return (backup_session.request({'action': 'kernel-versions'}) if backup_session
+                        else setup_actions.kernel_versions())
+
+            self.execute('Получение версий ядра из репозиториев…', query, self.show_kernel_versions)
+
+        def show_kernel_versions(self, versions):
+            if not versions:
+                self.status.set('Доступные версии ядра не найдены.')
+                messagebox.showinfo('Обновление ядра', self.status.get(), parent=self.root)
+                return
+            self.status.set('Выберите версию ядра.')
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Обновление ядра Linux')
+            dialog.transient(self.root)
+            dialog.resizable(False, False)
+            panel = ttk.Frame(dialog, padding=14)
+            panel.pack(fill='both', expand=True)
+            ttk.Label(panel, text=f'Работающее ядро — {os.uname().release}').pack(anchor='w')
+            ttk.Label(panel, text='Версия для установки').pack(anchor='w', pady=(10, 3))
+            labels = [f'{version} · ветка {branch}' for branch, version in (item.split('/') for item in versions)]
+            selector = ttk.Combobox(panel, values=labels, state='readonly', width=34)
+            selector.current(0)
+            selector.pack(fill='x')
+            ttk.Label(panel, text='Для загрузки нового ядра потребуется перезагрузка.',
+                      style='Muted.TLabel').pack(anchor='w', pady=(8, 10))
+
+            def install():
+                selection = versions[selector.current()]
+                _, version = selection.split('/')
+                if messagebox.askokcancel('Установка ядра', f'Установить ядро {version}?', parent=dialog):
+                    dialog.destroy()
+
+                    def done(code):
+                        if code == 0:
+                            self.status.set(f'Ядро {version} установлено. Для загрузки нужна перезагрузка.')
+                        else:
+                            self.action_done('Установка ядра', code, refresh_checks=False)
+
+                    self.execute(f'Установка ядра {version}…', lambda: self.stream('app', 'kernel-install', selection),
+                                 done, show_log=True)
+
+            buttons = ttk.Frame(panel)
+            buttons.pack(fill='x')
+            ttk.Button(buttons, text='Установить', command=install, style='Action.TButton').pack(side='right')
+            ttk.Button(buttons, text='Закрыть', command=dialog.destroy).pack(side='right', padx=(0, 7))
+            dialog.bind('<Escape>', lambda _event: dialog.destroy())
+
+            def focus_picker(event):
+                if event.widget == dialog:
+                    dialog.grab_set()
+                    selector.focus_set()
+
+            dialog.bind('<Map>', focus_picker)
+
+        def add_printer(self):
+            device = self.selected()
+            if not device or device.queue:
+                return
+            make_default = self.default.get()
+            prompt = f'Создать постоянную очередь для {device.name}?'
+            packages = printers.recipe(device).packages if printers.scheme(device.uri) not in printers.IPP else ()
+            if packages:
+                prompt += '\n\nПри необходимости будут установлены пакеты: ' + ', '.join(packages) + '.'
+            if make_default:
+                prompt += '\n\nПринтер будет назначен системным по умолчанию.'
+            if not messagebox.askokcancel('Настройка принтера', prompt, parent=self.root):
+                return
+            payload = json.dumps({'device': asdict(device), 'default': make_default}, ensure_ascii=False)
+            previous_devices = list(self.devices)
+
+            def install():
+                code = self.stream('app', 'install', payload)
+                if code:
+                    raise RuntimeError('Не удалось завершить настройку принтера. Причина указана в журнале.')
+                detected, warnings = printers.discover()
+                devices = printers.merge_devices(detected + previous_devices)
+                printers.mark_configured(devices)
+                return devices, warnings
+
+            def done(result):
+                self.default.set(False)
+                self.show_devices(result)
+                self.status.set('Настройка принтера завершена. Подробности в журнале.')
+                self.tabs.select(self.printers_tab)
+                self.check_readiness()
+
+            self.execute('Настройка принтера…', install, done, True)
+
+        def open_recipe(self):
+            device = self.selected()
+            webbrowser.open(printers.recipe(device).url if device else printers.CATEGORY)
+
+        def open_print_settings(self):
+            tool = shutil.which('system-config-printer')
+            if tool:
+                subprocess.Popen([tool], start_new_session=True)
+            else:
+                webbrowser.open('http://localhost:631')
+
+        def offer_restart(self, code):
+            status = {0: 'Настройка завершена.', 2: 'Настройка завершена с предупреждениями.',
+                      1: 'Настройка завершена с ошибками. Подробности в журнале.'}[code]
+            if messagebox.askyesno('Настройка завершена', f'{status}\n\nПерезагрузить компьютер сейчас?', parent=self.root):
+                self.reboot_now()
+
+        def reboot_now(self):
+            def done(code):
+                self.status.set('Запрошена перезагрузка.' if code == 0 else 'Перезагрузка не запущена. Подробности в журнале.')
+
+            self.execute('Запрос на перезагрузку…', lambda: self.stream('app', 'reboot'), done, True)
+
+        def restart(self):
+            if messagebox.askokcancel('Перезагрузка', 'Перезагрузить этот компьютер сейчас?', parent=self.root):
+                self.reboot_now()
+
+        def close(self):
+            if self.busy:
+                messagebox.showinfo('Операция выполняется', 'Дождитесь завершения текущей операции.', parent=self.root)
+            elif self.checking or self.testing_environments:
+                if self.pending_network:
+                    self.cancel_final_network()
+                self.closing.set()
+                self.root.withdraw()
+            else:
+                self.root.destroy()
+
+    root = tk.Tk(className='GIAPrepare')
+    App(root)
+    root.mainloop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Графическая подготовка ГИА на МОС12')
+    parser.add_argument('--user', help='обычная учётная запись для настроек рабочего стола при запуске от root')
+    parser.add_argument('--discover', action='store_true', help='вывести результат поиска принтеров в JSON')
+    parser.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'reboot', 'software-plan', 'software-install',
+                                            'backups', 'backup-session', 'network-restore', 'network-final',
+                                            'sync-clock', 'kernel-install', 'prepare', 'app-update'),
+                        help=argparse.SUPPRESS)
+    parser.add_argument('payload', nargs='?', default='', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        if args.admin:
+            return administrative(args.admin, args.payload)
+        elif args.discover:
+            print(printers.discovery_json(privileged=os.geteuid() == 0))
+        else:
+            session = BackupSession()
+            try:
+                if session.authorize():
+                    gui(args.user, session)
+            finally:
+                session.close()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ImportError) as exc:
+        print(f'Ошибка: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

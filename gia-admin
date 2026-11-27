@@ -1,0 +1,18 @@
+#!/bin/bash
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+cd /
+case ${1:-} in
+    core)
+        shift
+        exec /bin/bash /opt/dno-gia/DNO_Prepare_GIA_2026_9.sh "$@"
+        ;;
+    app)
+        shift
+        exec /usr/bin/python3 -Es /opt/dno-gia/gia_gui.py --admin "$@"
+        ;;
+    *)
+        echo 'Неизвестное административное действие.' >&2
+        exit 64
+        ;;
+esac

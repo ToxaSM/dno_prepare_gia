@@ -1,0 +1,415 @@
+"""Paired Btrfs snapshots for the MOS12 root and home subvolumes."""
+
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from uuid import uuid4
+
+import printers
+
+
+STORE_NAME = '.dno-gia-backups'
+NAME = re.compile(r'[@A-Za-z0-9_-]+\Z')
+COPY_ID = re.compile(r'\d{8}T\d{12}Z-[0-9a-f]{8}\Z')
+TX_ID = re.compile(r'[0-9a-f]{32}\Z')
+FS_UUID = re.compile(r'[a-f0-9-]{36}\Z')
+PARTS = ('root', 'home')
+
+
+@dataclass(frozen=True)
+class Layout:
+    uuid: str
+    names: tuple
+    mounted: tuple
+    boot_kernel: str = ''
+    restore_problem: str = ''
+    boot_initrd: str = ''
+
+
+def mount_row(target):
+    response = printers.checked('findmnt', '--json', '--target', target,
+                                '--output', 'TARGET,FSTYPE,FSROOT,UUID,OPTIONS')
+    return json.loads(response)['filesystems'][0]
+
+
+def mount_options(value):
+    return dict(item.split('=', 1) for item in value.split(',') if '=' in item)
+
+
+def boot_layout(fstab, filesystem):
+    rows = [line.split() for line in fstab.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+    names = []
+    for target in ('/', '/home'):
+        entries = [fields for fields in rows if len(fields) >= 4 and fields[1] == target]
+        if len(entries) != 1:
+            raise RuntimeError(f'В fstab не найдено однозначное монтирование {target}.')
+        source, _, kind, options, *_ = entries[0]
+        settings = mount_options(options)
+        subvol = settings.get('subvol', '').lstrip('/')
+        if source.lower() != ('UUID=' + filesystem).lower() or kind != 'btrfs' or 'subvolid' in settings or not NAME.fullmatch(subvol):
+            raise RuntimeError(f'В fstab для {target} ожидается именованный подтом общей Btrfs.')
+        names.append(subvol)
+    if names[0] == names[1]:
+        raise RuntimeError('Для резервирования нужны отдельные подтома / и /home.')
+    return tuple(names)
+
+
+def system_layout():
+    roots = [mount_row(path) for path in ('/', '/home')]
+    filesystem = roots[0].get('uuid') or ''
+    if not FS_UUID.fullmatch(filesystem) or any(row['fstype'] != 'btrfs' or row['uuid'] != filesystem or row['target'] != target
+                                               for row, target in zip(roots, ('/', '/home'))):
+        raise RuntimeError('Нужны отдельные подтома / и /home на одной Btrfs.')
+    names = boot_layout(Path('/etc/fstab').read_text(encoding='utf-8'), filesystem)
+    mounted = tuple(int(mount_options(row['options'])['subvolid']) for row in roots)
+    args = dict(item.split('=', 1) for item in Path('/proc/cmdline').read_text(encoding='utf-8').split() if '=' in item)
+    flags = mount_options(args.get('rootflags', ''))
+    kernel = Path(args.get('BOOT_IMAGE', '')).name
+    release = kernel.partition('vmlinuz-')[2]
+    initrd = next((name for name in (f'initrd-{release}.img', f'initramfs-{release}.img')
+                   if release and Path('/boot', name).is_file()), '')
+    problem = ''
+    if flags.get('subvol', '').lstrip('/') != names[0] or 'subvolid' in flags or args.get('root', '').lower() != ('UUID=' + filesystem).lower():
+        problem = 'Загрузчик должен выбирать корневой подтом по имени и UUID файловой системы.'
+    elif mount_row('/boot')['target'] != '/' or not kernel.startswith('vmlinuz-') or not initrd:
+        problem = 'Проверка загрузки требует /boot внутри корневого подтома, образ ядра и соответствующий initrd.'
+    return Layout(filesystem, names, mounted, kernel, problem, initrd)
+
+
+@contextmanager
+def mounted_top(layout, writable):
+    directory = Path(tempfile.mkdtemp(prefix='dno-gia-btrfs-', dir='/run'))
+    mounted = False
+    try:
+        flags = 'subvolid=5,' + ('rw' if writable else 'ro')
+        printers.checked('mount', '-t', 'btrfs', '-o', flags, 'UUID=' + layout.uuid, str(directory), timeout=30)
+        mounted = True
+        yield directory
+    finally:
+        if mounted:
+            printers.checked('umount', str(directory), timeout=25)
+        directory.rmdir()
+
+
+def btrfs(*args):
+    return printers.checked('btrfs', *map(str, args), timeout=180)
+
+
+def subvol_id(path):
+    output = btrfs('subvolume', 'show', path)
+    match = re.search(r'^\s*Subvolume ID:\s*(\d+)', output, re.M)
+    if not match:
+        raise RuntimeError(f'Btrfs не вернула идентификатор подтома {path.name}.')
+    return int(match[1])
+
+
+def read_only(path):
+    return btrfs('property', 'get', '-ts', path, 'ro').strip() == 'ro=true'
+
+
+def exchange(left, right):
+    # RENAME_EXCHANGE preserves both subvolume names even if one swap fails.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(left), -100, os.fsencode(right), 2):
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno), str(left))
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        json.dump(value, file, ensure_ascii=False)
+        file.write('\n')
+        file.flush()
+        os.fsync(file.fileno())
+    try:
+        temporary.replace(path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+@dataclass(frozen=True)
+class Copy:
+    key: str
+    date: str
+    reason: str
+    paths: tuple
+
+    def row(self):
+        return {'id': self.key, 'date': self.date, 'reason': self.reason}
+
+
+class Store:
+    def __init__(self, top, layout):
+        self.top = top
+        self.layout = layout
+        self.active = tuple(top / name for name in layout.names)
+        self.base = top / STORE_NAME
+        self.copies = self.base / 'copies'
+        self.transactions = self.base / 'transactions'
+        self.pending = self.base / 'restore.json'
+        self.audit_log = self.base / 'backups.log'
+        if os.path.lexists(self.base) and (self.base.is_symlink() or not self.base.is_dir() or self.base.stat().st_uid != 0
+                                             or self.base.stat().st_mode & 0o022):
+            raise RuntimeError('Каталог резервных копий должен принадлежать root и быть защищён от записи другими пользователями.')
+
+    def initialize(self):
+        for path in (self.base, self.copies, self.transactions):
+            path.mkdir(mode=0o700, exist_ok=True)
+
+    def audit(self, event):
+        line = f'{timestamp()}  {event}\n'
+        with self.audit_log.open('a', encoding='utf-8') as log:
+            log.write(line)
+            log.flush()
+            os.fsync(log.fileno())
+
+    def history(self):
+        result = []
+        if self.copies.exists():
+            for folder in self.copies.iterdir():
+                if not COPY_ID.fullmatch(folder.name) or not folder.is_dir() or folder.is_symlink():
+                    continue
+                metadata = folder / 'copy.json'
+                paths = tuple(folder / part for part in PARTS)
+                if metadata.is_file() and all(path.is_dir() and not path.is_symlink() for path in paths):
+                    info = json.loads(metadata.read_text(encoding='utf-8'))
+                    result.append(Copy(folder.name, info['date'], info['reason'], paths))
+        # Package btrfs-snapshot-gui 2.6 creates [prefix-]root/home-YYYY-MM-DD-HH-MM at level 5.
+        pattern = re.compile(r'(?:(?P<prefix>[A-Za-z0-9]+)-)?(?P<name>' + '|'.join(map(re.escape, self.layout.names))
+                             + r')-(?P<date>\d{4}-\d\d-\d\d-\d\d-\d\d)\Z')
+        groups = {}
+        for folder in self.top.iterdir():
+            found = pattern.fullmatch(folder.name)
+            if found and folder.is_dir() and not folder.is_symlink():
+                key = found['prefix'] or '', found['date']
+                groups.setdefault(key, {})[found['name']] = folder
+        for (prefix, stamp), grouped in groups.items():
+            if all(name in grouped for name in self.layout.names):
+                paths = tuple(grouped[name] for name in self.layout.names)
+                if all(path.stat().st_ino == 256 and read_only(path) for path in paths):
+                    try:
+                        date = datetime.strptime(stamp, '%Y-%m-%d-%H-%M').astimezone(timezone.utc).isoformat(timespec='seconds')
+                    except ValueError:
+                        continue
+                    result.append(Copy(f'legacy-{prefix}-{stamp}', date, 'Штатная утилита Btrfs', paths))
+        return sorted(result, key=lambda copy: copy.date, reverse=True)
+
+    def get_copy(self, key):
+        for copy in self.history():
+            if copy.key == key:
+                if not all(read_only(path) for path in copy.paths):
+                    break
+                return copy
+        raise RuntimeError('Полная резервная копия не найдена. Обновите список.')
+
+    def visible_ids(self):
+        return tuple(subvol_id(path) for path in self.active)
+
+    def restore_state(self):
+        if not self.pending.is_file():
+            return '', None
+        state = json.loads(self.pending.read_text(encoding='utf-8'))
+        if not TX_ID.fullmatch(state.get('transaction', '')):
+            raise RuntimeError('Журнал восстановления повреждён.')
+        current = self.visible_ids()
+        stage_ids = tuple(state['new'])
+        old_ids = tuple(state['old'])
+        if current == stage_ids and self.layout.mounted in {stage_ids, old_ids}:
+            return ('booted' if self.layout.mounted == stage_ids else 'restart'), state
+        if current == old_ids and self.layout.mounted == old_ids:
+            return 'aborted', state
+        return 'interrupted', state
+
+    def state(self):
+        stage, _ = self.restore_state()
+        audit = ''
+        if self.audit_log.is_file():
+            with self.audit_log.open('rb') as file:
+                file.seek(max(0, self.audit_log.stat().st_size - 120000))
+                audit = file.read().decode('utf-8', errors='replace')
+        return {'copies': [copy.row() for copy in self.history()], 'status': stage,
+                'problem': self.layout.restore_problem, 'audit': audit}
+
+    def validate_active(self):
+        state, record = self.restore_state()
+        if state == 'restart':
+            raise RuntimeError('Восстановление подготовлено. Для следующей операции сначала перезагрузите компьютер.')
+        if state == 'interrupted':
+            raise RuntimeError(f'Восстановление прервано. Сохранены подтома и журнал в {STORE_NAME}/transactions/{record["transaction"]}.')
+        if self.visible_ids() != self.layout.mounted:
+            raise RuntimeError('Смонтированные подтома отличаются от подтомов, заданных в fstab.')
+        if state in {'booted', 'aborted'}:
+            retired = self.transactions / record['transaction']
+            retained = tuple(record['old'] if state == 'booted' else record['new'])
+            for part, expected in zip(PARTS, retained):
+                path = retired / part
+                if path.exists() and subvol_id(path) != expected:
+                    raise RuntimeError(f'Проверьте незавершённую операцию в {STORE_NAME}/transactions/{record["transaction"]}.')
+            self.remove_staged(retired)
+            self.audit('Восстановление подтверждено после загрузки.' if state == 'booted' else 'Незавершённая подготовка очищена.')
+            self.pending.unlink()
+            btrfs('filesystem', 'sync', self.top)
+
+    def check_nested(self):
+        listing = btrfs('subvolume', 'list', self.top)
+        for path in re.findall(r' path (.*)$', listing, re.M):
+            if any(path.startswith(name + '/') for name in self.layout.names):
+                raise RuntimeError(f'Обнаружен вложенный подтом {path}. Для него нужна отдельная копия.')
+
+    def remove_staged(self, directory):
+        if not directory.exists():
+            return
+        for part in PARTS:
+            path = directory / part
+            if path.exists():
+                btrfs('subvolume', 'delete', path)
+        metadata = directory / 'copy.json'
+        if metadata.is_file():
+            metadata.unlink()
+        directory.rmdir()
+
+    def create(self, reason='Вручную'):
+        self.initialize()
+        self.validate_active()
+        self.check_nested()
+        key = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ-') + uuid4().hex[:8]
+        stage = self.copies / ('.creating-' + key)
+        stage.mkdir(mode=0o700)
+        try:
+            btrfs('filesystem', 'sync', self.top)
+            for source, part in zip(self.active, PARTS):
+                btrfs('subvolume', 'snapshot', '-r', source, stage / part)
+            write_json(stage / 'copy.json', {'date': timestamp(), 'reason': reason})
+            stage.rename(self.copies / key)
+        except Exception:
+            self.remove_staged(stage)
+            raise
+        self.audit(f'Создана резервная копия {key} ({reason}).')
+        btrfs('filesystem', 'sync', self.top)
+        return key
+
+    def delete(self, key):
+        self.initialize()
+        self.validate_active()
+        copy = self.get_copy(key)
+        stage = self.copies / ('.deleting-' + uuid4().hex)
+        if COPY_ID.fullmatch(key):
+            copy.paths[0].parent.rename(stage)
+        else:
+            stage.mkdir(mode=0o700)
+            moved = []
+            try:
+                for source, part in zip(copy.paths, PARTS):
+                    source.rename(stage / part)
+                    moved.append((source, stage / part))
+            except Exception:
+                for source, temporary in reversed(moved):
+                    temporary.rename(source)
+                stage.rmdir()
+                raise
+        self.audit(f'Подтома копии {key} перемещены для удаления.')
+        self.remove_staged(stage)
+        self.audit(f'Удалена резервная копия {key}.')
+        btrfs('filesystem', 'sync', self.top)
+
+    def restore(self, key, preserve):
+        self.initialize()
+        self.validate_active()
+        self.check_nested()
+        if self.layout.restore_problem:
+            raise RuntimeError(self.layout.restore_problem)
+        copy = self.get_copy(key)
+        root = copy.paths[0]
+        fstab = safe_file(root, 'etc/fstab').read_text(encoding='utf-8')
+        if boot_layout(fstab, self.layout.uuid) != self.layout.names:
+            raise RuntimeError('В снимке корня задана другая схема подтомов в fstab.')
+        for name in (self.layout.boot_kernel, self.layout.boot_initrd):
+            if name:
+                safe_file(root, 'boot/' + name)
+        if preserve:
+            self.create('Перед восстановлением')
+
+        transaction = uuid4().hex
+        stage = self.transactions / transaction
+        stage.mkdir(mode=0o700)
+        replacements = tuple(stage / part for part in PARTS)
+        try:
+            for source, dest in zip(copy.paths, replacements):
+                btrfs('subvolume', 'snapshot', source, dest)
+            record = {'transaction': transaction, 'old': self.visible_ids(), 'new': tuple(map(subvol_id, replacements))}
+            write_json(self.pending, record)
+            btrfs('filesystem', 'sync', self.top)
+        except Exception:
+            if not self.pending.exists():
+                self.remove_staged(stage)
+            raise
+
+        swapped = []
+        try:
+            for dest, replacement in zip(self.active, replacements):
+                exchange(dest, replacement)
+                swapped.append((dest, replacement))
+        except OSError as error:
+            try:
+                for dest, replacement in reversed(swapped):
+                    exchange(dest, replacement)
+                btrfs('filesystem', 'sync', self.top)
+            except (OSError, RuntimeError) as rollback_error:
+                raise RuntimeError(f'Проверьте состояние подтомов вручную. Журнал операции {transaction}: {rollback_error}') from error
+            self.audit(f'Переключение подтомов отменено: {error}.')
+            raise
+        self.audit(f'Подготовлено восстановление {key} ({transaction}). Для применения нужна перезагрузка.')
+        btrfs('filesystem', 'sync', self.top)
+
+
+def safe_file(root, name):
+    path = (root / name).resolve()
+    if root.resolve() not in path.parents or not path.is_file():
+        raise RuntimeError(f'В снимке корня отсутствует файл {name}, нужный для загрузки.')
+    return path
+
+
+def execute(request):
+    action = request['action']
+    if action not in {'list', 'create', 'delete', 'restore'}:
+        raise ValueError('Неизвестное действие с резервными копиями.')
+    with printers.locked():
+        layout = system_layout()
+        with mounted_top(layout, writable=action != 'list') as top:
+            store = Store(top, layout)
+            try:
+                if action == 'create':
+                    store.create()
+                elif action == 'delete':
+                    store.delete(request['id'])
+                elif action == 'restore':
+                    store.restore(request['id'], request.get('preserve') is True)
+                return store.state()
+            except (OSError, RuntimeError, ValueError) as error:
+                if action != 'list' and store.base.is_dir():
+                    try:
+                        store.audit(f'Ошибка операции {action}: {error}')
+                    except OSError:
+                        pass
+                raise
+
+
+def create_before_preparation():
+    with printers.locked():
+        layout = system_layout()
+        with mounted_top(layout, writable=True) as top:
+            return Store(top, layout).create('Перед подготовкой к ГИА')

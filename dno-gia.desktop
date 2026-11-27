@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Подготовка ПК к ГИА 2027
+Comment=Подготовка МОС12 к экзаменам, установка программ и настройка принтеров
+Exec=/usr/bin/python3 -Es /opt/dno-gia/gia_gui.py
+TryExec=/usr/bin/python3
+Icon=/opt/dno-gia/dno-gia.png
+Terminal=false
+Categories=Utility;
+StartupNotify=true
+StartupWMClass=Giaprepare

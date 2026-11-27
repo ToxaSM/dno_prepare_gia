@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <icon_name>applications-education</icon_name>
+  <action id="ru.dno.gia.admin">
+    <description>Run a GIA preparation action</description>
+    <description xml:lang="ru">Выполнить действие подготовки к ГИА</description>
+    <message>Administrator authentication is required to launch GIA preparation and change workstation settings.</message>
+    <message xml:lang="ru">Для запуска «Подготовки к ГИА» или изменения системных настроек требуется пароль администратора.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/dno-gia/gia-admin</annotate>
+  </action>
+</policyconfig>

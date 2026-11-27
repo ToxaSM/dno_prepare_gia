@@ -1,0 +1,270 @@
+"""Install the MOS12 workstation applications listed by Moscow RCOI for 2027."""
+
+from dataclasses import dataclass
+from functools import cmp_to_key
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
+
+import printers
+
+
+RCOI = 'https://rcoi.mcko.ru/resources/upload/RichFilemanager/documents/2026-2027/org_metod/'
+SOURCES = {'kege': RCOI + '11/Перечень_ПО_ЕГЭ_ИНФ-2027_г.pdf',
+           'koge': RCOI + '9/Перечень_ПО_ОГЭ_ИНФ-2027.pdf'}
+PROFILES = {'kege': 'КЕГЭ', 'koge': 'КОГЭ', 'all': 'КЕГЭ и КОГЭ'}
+ECLIPSE_URL = ('https://archive.eclipse.org/technology/epp/downloads/release/2020-09/R/'
+               'eclipse-java-2020-09-R-linux-gtk-x86_64.tar.gz')
+ECLIPSE_SHA512 = ('38b063a4df5a0ae6d22f82fb1c64281e462ef8b4de6e4cc970d47e89575c447376550e'
+                  'bc8063b8bcf2c6532ac7a276fe9d4c79f140846357c4218899f9d93bf3')
+ECLIPSE_APP = Path('/opt/eclipse-java-2020-09')
+ECLIPSE_DESKTOP = Path('/usr/local/share/applications/dno-exam-eclipse.desktop')
+MC_ARCHIVE_RPM = 'https://mirror.rosa.ru/repo-archive/rosa2021.1/x86_64/main/mc-4.8.30-2-rosa2021.1.x86_64.rpm'
+MC_ARCHIVE_SHA256 = '95ad7615efad8e1c353bf7d66af8bd629d24891fcb7c8f2482338ea2c2579ec6'
+MC_ARCHIVE_CACHE = Path('/var/cache/dno-gia')
+RPM_FORMAT = 'DNO|%{name}|%{epoch}|%{version}|%{release}|%{arch}'
+EXTENSIONS = ('ms-dotnettools.csharp', 'ms-vscode.cpptools')
+
+
+@dataclass(frozen=True)
+class Requirement:
+    name: str
+    version: str = ''
+    title: str = ''
+    exact: bool = False
+
+    def title_with_version(self):
+        constraint = (' = ' if self.exact else ' ≥ ') + self.version if self.version else ''
+        return (self.title or self.name) + constraint
+
+
+COMMON = (
+    Requirement('libreoffice-writer', '24.8', 'LibreOffice Writer'),
+    Requirement('libreoffice-impress', '24.8', 'LibreOffice Impress'),
+    Requirement('libreoffice-calc', '24.8', 'LibreOffice Calc'),
+    Requirement('kumir-all', '2.1.0', 'КуМир', exact=True),
+    Requirement('codeblocks', '20.03', 'Code::Blocks'),
+    Requirement('gcc', '10.3.1', 'GNU C'),
+    Requirement('gcc-c++', '10.3.1', 'GNU C++'),
+    Requirement('pascalabcnet', '3.10.3', 'PascalABC.NET'),
+    Requirement('python3.11', '3.11', 'Python'),
+    Requirement('python3.11-idle', '3.11', 'Python IDLE'),
+    Requirement('wing-101', '10.0.10', 'Wing IDE 101'),
+    Requirement('pycharm-community', '2020.2.3', 'PyCharm Community'),
+    Requirement('mc', '4.8.30', 'Midnight Commander'),
+)
+KEGE = (
+    Requirement('vscode', '1.93.1', 'Visual Studio Code'),
+    Requirement('vscode-exam-extensions'),
+    Requirement('dotnet-sdk-10.0', title='.NET SDK 10'),
+    Requirement('java-11-openjdk-devel', '11.0.8', 'Java JDK 11'),
+    Requirement('eclipse-jdt', '4.17', 'Eclipse IDE for Java Developers'),
+)
+KOGE = (Requirement('basic256', '2.0.0.11', 'BASIC-256', exact=True),)
+
+
+@dataclass(frozen=True)
+class Package:
+    name: str
+    epoch: str
+    version: str
+    release: str
+    arch: str
+
+    def label(self):
+        return self.epoch if self.epoch.isdigit() else '0', self.version, self.release
+
+    def spec(self):
+        epoch = '' if self.label()[0] == '0' else self.epoch + ':'
+        return f'{self.name}-{epoch}{self.version}-{self.release}.{self.arch}'
+
+
+def requirements(profile):
+    if profile not in PROFILES:
+        raise ValueError('Выберите КЕГЭ, КОГЭ или оба профиля.')
+    return COMMON + (KEGE if profile != 'koge' else ()) + (KOGE if profile != 'kege' else ())
+
+
+def package_rows(output, arch):
+    rows = {}
+    for line in output.splitlines():
+        fields = line.split('|')
+        if len(fields) == 6 and fields[0] == 'DNO' and fields[-1] in {arch, 'noarch'}:
+            package = Package(*fields[1:])
+            rows.setdefault(package.name, []).append(package)
+    return rows
+
+
+def compatible(package, requirement, compare):
+    if not requirement.version:
+        return True
+    comparison = compare(('0', package.version, ''), ('0', requirement.version, ''))
+    return comparison == 0 if requirement.exact else comparison >= 0
+
+
+def system_packages(needs, arch):
+    installed = printers.checked('rpm', '-qa', '--qf', RPM_FORMAT + '\n', timeout=45)
+    rows = package_rows(installed, arch)
+    return {req.name: rows[req.name] for req in needs if req.name in rows}
+
+
+def eclipse_archive_installed():
+    marker = ECLIPSE_APP / '.verified-sha512'
+    return (ECLIPSE_APP / 'eclipse').is_file() and marker.is_file() and marker.read_text(encoding='ascii').strip() == ECLIPSE_SHA512
+
+
+def install_mc_archive():
+    MC_ARCHIVE_CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    source = MC_ARCHIVE_CACHE / MC_ARCHIVE_RPM.rsplit('/', 1)[-1]
+    if (not source.is_symlink() and source.is_file()
+            and hashlib.sha256(source.read_bytes()).hexdigest() == MC_ARCHIVE_SHA256):
+        print('Midnight Commander: используется архивный RPM из кеша.', flush=True)
+    else:
+        print('Midnight Commander: скачивание архивного RPM ROSA.', flush=True)
+        with tempfile.TemporaryDirectory(prefix='.mc-', dir=MC_ARCHIVE_CACHE) as directory:
+            staged = Path(directory) / source.name
+            subprocess.run(['/usr/bin/curl', '--fail', '--location', '--silent', '--show-error',
+                            '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '15',
+                            '--max-time', '90', '--output', str(staged), MC_ARCHIVE_RPM],
+                           check=True, stdin=subprocess.DEVNULL)
+            if hashlib.sha256(staged.read_bytes()).hexdigest() != MC_ARCHIVE_SHA256:
+                raise RuntimeError('Контрольная сумма архивного пакета Midnight Commander не совпала.')
+            staged.replace(source)
+    printers.checked('rpm', '-K', str(source))
+    subprocess.run(['/usr/bin/dnf', '-y', 'install', str(source)], check=True, stdin=subprocess.DEVNULL)
+
+
+def install_eclipse_archive():
+    # Stage on the same filesystem as the final directory. Check the publisher's
+    # pinned digest before handing the archive to tar.
+    with tempfile.TemporaryDirectory(prefix='.dno-eclipse-', dir=ECLIPSE_APP.parent) as temp:
+        work = Path(temp)
+        archive = work / 'eclipse.tar.gz'
+        print('Загрузка Eclipse IDE 2020-09 R из архива Eclipse Foundation (205 МБ)…', flush=True)
+        subprocess.run(['/usr/bin/curl', '--fail', '--location', '--silent', '--show-error', '--proto', '=https',
+                        '--connect-timeout', '15', '--max-time', '480', '--retry', '1', '--output', str(archive), ECLIPSE_URL],
+                       check=True, stdin=subprocess.DEVNULL)
+        digest = hashlib.sha512()
+        with archive.open('rb') as file:
+            for block in iter(lambda: file.read(1024 * 1024), b''):
+                digest.update(block)
+        if digest.hexdigest() != ECLIPSE_SHA512:
+            raise RuntimeError('Контрольная сумма архива Eclipse не совпала с опубликованной SHA-512.')
+        subprocess.run(['/bin/tar', '-xzf', str(archive), '-C', str(work), '--no-same-owner', '--no-same-permissions'],
+                       check=True, stdin=subprocess.DEVNULL)
+        eclipse = work / 'eclipse'
+        if not (eclipse / 'eclipse').is_file() or not (eclipse / 'eclipse.ini').is_file():
+            raise RuntimeError('В проверенном архиве Eclipse отсутствуют файлы запуска.')
+        (eclipse / '.verified-sha512').write_text(ECLIPSE_SHA512 + '\n', encoding='ascii')
+        eclipse.rename(ECLIPSE_APP)
+    print(f'Eclipse IDE установлен в {ECLIPSE_APP}.', flush=True)
+
+
+def write_eclipse_menu():
+    files = printers.checked('rpm', '-ql', 'java-11-openjdk-headless').splitlines()
+    java = next((file for file in files if file.startswith('/usr/lib/jvm/') and file.endswith('/bin/java') and Path(file).is_file()), None)
+    if not java:
+        raise RuntimeError('Не найден исполняемый файл OpenJDK 11 для запуска Eclipse.')
+    ECLIPSE_DESKTOP.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=ECLIPSE_DESKTOP.parent, delete=False) as output:
+        temp = Path(output.name)
+        output.write(f'''[Desktop Entry]
+Type=Application
+Name=Eclipse IDE for Java Developers (2020-09 R)
+Exec={ECLIPSE_APP}/eclipse -vm {java}
+Icon={ECLIPSE_APP}/icon.xpm
+Terminal=false
+Categories=Development;IDE;
+''')
+    try:
+        temp.chmod(0o644)
+        temp.replace(ECLIPSE_DESKTOP)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def run(profile, apply=False):
+    import rpm
+
+    needs = requirements(profile)
+    with printers.locked():
+        return _run(needs, profile, apply, rpm.labelCompare)
+
+
+def _run(needs, profile, apply, compare):
+    arch = printers.checked('rpm', '--eval', '%{_arch}').strip()
+    installed = system_packages(needs, arch)
+    print(f'ПО для {PROFILES[profile]} · перечень РЦОИ 2027 года', flush=True)
+    print('Офисный комплект: LibreOffice. Для встроенных программ используется набор МОС12.', flush=True)
+    unresolved = [req for req in needs if not any(compatible(pkg, req, compare) for pkg in installed.get(req.name, []))]
+    available = {}
+    if unresolved:
+        query = printers.command('dnf', '-q', '--refresh' if apply else '--cacheonly', 'repoquery',
+                                 f'--archlist={arch},noarch', '--qf', RPM_FORMAT,
+                                 *(req.name for req in unresolved), timeout=180)
+        if query.returncode:
+            raise RuntimeError(query.stderr.strip() or 'Не удалось прочитать репозитории МОС12.')
+        available = package_rows(query.stdout, arch)
+    to_install = []
+    missing = []
+    use_eclipse_archive = False
+    archive_mc = None
+    for req in needs:
+        current = installed.get(req.name, [])
+        selected = next((pkg for pkg in current if compatible(pkg, req, compare)), None)
+        if selected:
+            print(f'✓ {req.title or req.name}: {selected.version} уже установлен.', flush=True)
+            continue
+        options = [pkg for pkg in available.get(req.name, []) if compatible(pkg, req, compare)]
+        newer_installed = req.exact and any(compare(('0', pkg.version, ''), ('0', req.version, '')) > 0 for pkg in current)
+        if options and not newer_installed:
+            options.sort(key=cmp_to_key(lambda left, right: compare(left.label(), right.label())))
+            to_install.append((req, options[-1]))
+            print(f'+ {req.title or req.name}: {options[-1].version} из репозитория.', flush=True)
+        elif req.name == 'mc' and req.version == '4.8.30' and arch == 'x86_64':
+            archive_mc = req
+            observed = ', '.join(sorted({pkg.version for pkg in current})) or 'пакет отсутствует'
+            print(f'+ Midnight Commander 4.8.30 из архива ROSA. Сейчас: {observed}.', flush=True)
+        elif req.name == 'eclipse-jdt' and arch == 'x86_64':
+            use_eclipse_archive = True
+            status = 'уже установлен' if eclipse_archive_installed() else 'из архива Eclipse Foundation (SHA-512)'
+            print(f'• Eclipse IDE 2020-09 R: {status}.', flush=True)
+        else:
+            observed = ', '.join(sorted({pkg.version for pkg in current + available.get(req.name, [])})) or 'нет'
+            missing.append(req.title_with_version())
+            print(f'⚠ {missing[-1]}: подходящий пакет не выбран. Найденные версии: {observed}.', flush=True)
+    if apply:
+        if to_install:
+            subprocess.run(['/usr/bin/dnf', '-y', 'install', *(package.spec() for _, package in to_install)],
+                           check=True, stdin=subprocess.DEVNULL)
+            checked_installed = system_packages([req for req, _ in to_install], arch)
+            for req, _ in to_install:
+                if not any(compatible(pkg, req, compare) for pkg in checked_installed.get(req.name, [])):
+                    missing.append(req.title_with_version())
+        if archive_mc:
+            try:
+                checked_installed = system_packages([archive_mc], arch)
+                if not any(compatible(pkg, archive_mc, compare) for pkg in checked_installed.get('mc', [])):
+                    install_mc_archive()
+                    checked_installed = system_packages([archive_mc], arch)
+                    if not any(compatible(pkg, archive_mc, compare) for pkg in checked_installed.get('mc', [])):
+                        raise RuntimeError('RPM не подтвердил установку версии 4.8.30 или новее.')
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                missing.append(archive_mc.title_with_version())
+                print(f'⚠ Midnight Commander: {error}', flush=True)
+        if use_eclipse_archive:
+            if not eclipse_archive_installed():
+                install_eclipse_archive()
+            write_eclipse_menu()
+        if profile != 'koge':
+            listing = printers.command('rpm', '-ql', 'vscode-exam-extensions').stdout.splitlines()
+            for extension in EXTENSIONS:
+                if not any('/' + extension + '-' in path and path.endswith('/package.json') and Path(path).is_file() for path in listing):
+                    missing.append(extension + ' из vscode-exam-extensions')
+    if missing:
+        print('Требуют внимания: ' + ', '.join(dict.fromkeys(missing)), flush=True)
+        return 2
+    print('Проверка комплекта завершена.' if apply else 'План установки сформирован.', flush=True)
+    return 0
