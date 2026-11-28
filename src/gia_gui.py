@@ -39,7 +39,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.2'
+APP_VERSION = '1.3.3'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -99,22 +99,31 @@ STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clo
                         'app-update'}
 
 
-def read_manual_profile(path):
+def read_manual_profile(path, *, with_password=False):
     data = json.loads(path.read_text(encoding='utf-8'))
     if (not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('actions'), list)
             or not all(isinstance(action, str) for action in data['actions'])):
         raise ValueError('Файл не соответствует формату профиля ручной настройки.')
-    return set(data['actions'])
+    actions = set(data['actions'])
+    if not with_password:
+        return actions
+    password_hash = data.get('examen_password_hash')
+    if password_hash is not None and not setup_actions.valid_exam_password_hash(password_hash):
+        raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
+    return actions, password_hash
 
 
-def write_manual_profile(path, actions):
+def write_manual_profile(path, actions, password_hash=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.gia-profile-', delete=False, mode='w',
                                          encoding='utf-8') as output:
             temporary = Path(output.name)
-            json.dump({'version': 1, 'actions': list(actions)}, output, ensure_ascii=False, indent=2)
+            profile = {'version': 1, 'actions': list(actions)}
+            if password_hash is not None:
+                profile['examen_password_hash'] = password_hash
+            json.dump(profile, output, ensure_ascii=False, indent=2)
             output.write('\n')
         temporary.replace(path)
     finally:
@@ -137,6 +146,9 @@ def run_preparation(request):
                                                             for step in selected):
         raise ValueError('Выберите действия подготовки к ГИА.')
     target = preparation_user(request.get('user'))
+    exam_password = request.get('examen_password_hash')
+    if exam_password is not None and not setup_actions.valid_exam_password_hash(exam_password):
+        raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
     plan = [(step, title) for step, title in PREPARATION_ACTIONS.items() if step in selected]
     plan.sort(key=lambda item: (item[0] == 'network-disable', item[0] != 'exam-user'))
     total = len(plan) + 1
@@ -172,7 +184,7 @@ def run_preparation(request):
         print(f'[{index}/{step_count}] {title}', flush=True)
         try:
             if step == 'exam-user':
-                setup_actions.prepare_exam_user()
+                setup_actions.prepare_exam_user(exam_password)
                 target = setup_actions.EXAM_USER
                 status = 0
             elif step in SOFTWARE_ACTIONS:
@@ -244,6 +256,13 @@ def administrative(action, payload):
         return setup_actions.install_kernel(payload)
     elif action == 'prepare':
         return run_preparation(json.loads(payload))
+    elif action == 'prepare-piped':
+        # Read the request without prefetching the STOP command.
+        with os.fdopen(os.dup(sys.stdin.fileno()), 'rb', buffering=0) as stream:
+            line = stream.readline(65537)
+        if len(line) > 65536 or not line.endswith(b'\n'):
+            raise ValueError('Не удалось прочитать параметры подготовки.')
+        return run_preparation(json.loads(line))
     elif action == 'app-update':
         with printers.locked():
             return release_updates.install(APP_VERSION, payload)
@@ -271,11 +290,17 @@ def send_preparation_stop(process):
         pass
 
 
-def stream_admin_process(args, env, preparation, on_line, on_start):
+def stream_admin_process(args, env, preparation, on_line, on_start, preparation_payload=None):
     with subprocess.Popen(args, env=env, stdin=subprocess.PIPE if preparation else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
                           errors='replace') as process:
         if preparation:
+            if preparation_payload is not None:
+                try:
+                    process.stdin.write(preparation_payload + '\n')
+                    process.stdin.flush()
+                except BrokenPipeError:
+                    pass
             on_start(lambda: send_preparation_stop(process))
         for line in process.stdout:
             on_line(line)
@@ -308,7 +333,8 @@ def serve_backup_session():
         payload = request.get('payload', '')
         if not isinstance(payload, str):
             raise ValueError('Неверные параметры административной операции.')
-        args, env = admin_command('app', action, payload)
+        preparation = action == 'prepare'
+        args, env = admin_command('app', *(['prepare-piped'] if preparation else [action, payload]))
         watcher = None
 
         def watch(cancel):
@@ -322,7 +348,8 @@ def serve_backup_session():
             watcher.start()
 
         try:
-            return stream_admin_process(args, env, action == 'prepare', lambda line: reply({'line': line}), watch)
+            return stream_admin_process(args, env, preparation, lambda line: reply({'line': line}), watch,
+                                        payload if preparation else None)
         finally:
             if watcher:
                 stop.set()
@@ -436,7 +463,7 @@ def desktop_colors():
 
 def gui(target_user, backup_session=None):
     import tkinter as tk
-    from tkinter import filedialog, font, messagebox, ttk
+    from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
     colors = desktop_colors()
     environment_colors = {
@@ -651,6 +678,7 @@ def gui(target_user, backup_session=None):
             self.log_widgets = []
             config_home = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
             self.manual_profile_path = config_home / 'dno-gia' / 'manual-selection.json'
+            self.exam_password = None
             self.state_dir = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'dno-gia'
             self.environment_history_path = self.state_dir / 'ide-checks.json'
             history_error = ''
@@ -744,7 +772,8 @@ def gui(target_user, backup_session=None):
             if history_error:
                 self.append(history_error)
             try:
-                self.set_manual_selection(read_manual_profile(self.manual_profile_path))
+                actions, self.exam_password = read_manual_profile(self.manual_profile_path, with_password=True)
+                self.set_manual_selection(actions)
             except FileNotFoundError:
                 pass
             except (OSError, ValueError) as error:
@@ -1170,7 +1199,7 @@ def gui(target_user, backup_session=None):
 
         def manual_selection_changed(self):
             try:
-                write_manual_profile(self.manual_profile_path, self.manual_selection())
+                write_manual_profile(self.manual_profile_path, self.manual_selection(), self.exam_password)
             except OSError as error:
                 self.status.set('Не удалось сохранить выбор ручной настройки.')
                 self.append(f'Ручная настройка: {error}')
@@ -1182,7 +1211,7 @@ def gui(target_user, backup_session=None):
                                                 parent=self.root)
             if path:
                 try:
-                    write_manual_profile(Path(path), self.manual_selection())
+                    write_manual_profile(Path(path), self.manual_selection(), self.exam_password)
                 except OSError as error:
                     messagebox.showerror('Не удалось сохранить профиль', str(error), parent=self.root)
                 else:
@@ -1193,11 +1222,14 @@ def gui(target_user, backup_session=None):
                                              parent=self.root)
             if path:
                 try:
-                    actions = read_manual_profile(Path(path))
-                    write_manual_profile(self.manual_profile_path, (key for key in self.vars if key in actions))
+                    actions, password_hash = read_manual_profile(Path(path), with_password=True)
+                    password_hash = password_hash or self.exam_password
+                    write_manual_profile(self.manual_profile_path, (key for key in self.vars if key in actions),
+                                         password_hash)
                 except (OSError, ValueError) as error:
                     messagebox.showerror('Не удалось загрузить профиль', str(error), parent=self.root)
                 else:
+                    self.exam_password = password_hash
                     self.set_manual_selection(actions)
                     self.status.set('Профиль ручной настройки загружен.')
                     self.update_buttons()
@@ -2151,8 +2183,8 @@ def gui(target_user, backup_session=None):
                 if backup_session and kind == 'app':
                     action, *payload = params
                     return backup_session.stream(action, payload[0] if payload else '', receive, started)
-                args, env = admin_command(kind, *params)
-                return stream_admin_process(args, env, preparation, receive, started)
+                args, env = admin_command(kind, *(['prepare-piped'] if preparation else params))
+                return stream_admin_process(args, env, preparation, receive, started, params[1] if preparation else None)
             finally:
                 if preparation:
                     with self.preparation_lock:
@@ -2175,6 +2207,35 @@ def gui(target_user, backup_session=None):
             self.status.set('Остановка после текущей задачи…')
             self.append('Запрошена остановка подготовки после текущей задачи.')
             self.update_buttons()
+
+        def request_exam_password(self):
+            if self.exam_password:
+                reuse = messagebox.askyesnocancel('Пароль Examen',
+                                                  'Использовать пароль Examen из профиля?\n\nНет — задать другой пароль.',
+                                                  parent=self.root)
+                if reuse is None:
+                    return None
+                if reuse:
+                    return self.exam_password
+            while True:
+                password = simpledialog.askstring('Пароль Examen', 'Введите пароль для новой учётной записи Examen.',
+                                                  show='•', parent=self.root)
+                if password is None:
+                    return None
+                repeat = simpledialog.askstring('Пароль Examen', 'Повторите пароль Examen.', show='•', parent=self.root)
+                if repeat is None:
+                    return None
+                if password == repeat:
+                    break
+                messagebox.showerror('Пароль Examen', 'Пароли не совпадают.', parent=self.root)
+            try:
+                encoded = setup_actions.exam_password_hash(password)
+                write_manual_profile(self.manual_profile_path, self.manual_selection(), encoded)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                messagebox.showerror('Пароль Examen', str(error), parent=self.root)
+                return None
+            self.exam_password = encoded
+            return encoded
 
         def prepare(self, full=False):
             if self.busy or self.testing_environments or self.pending_network:
@@ -2209,6 +2270,7 @@ def gui(target_user, backup_session=None):
             else:
                 selected = self.available_manual_selection()
             configuration_user = setup_actions.EXAM_USER if 'exam-user' in selected else current_user
+            new_exam_user = 'exam-user' in selected and not setup_actions.exam_user_exists()
             selected.sort(key=lambda key: key == 'network-disable')
             defer_network = 'network-disable' in selected
             title = 'Полная подготовка' if full else 'Выбранные действия'
@@ -2224,7 +2286,7 @@ def gui(target_user, backup_session=None):
             elif 'power-saving' in selected and os.geteuid() == 0:
                 prompt += '\n\nДля настройки KDE при запуске от root укажите обычного пользователя через --user.'
             if 'exam-user' in selected:
-                prompt += '\n\nДля Examen будет установлен пароль и включён автоматический вход в KDE Plasma.'
+                prompt += '\n\nДля Examen будет включён автоматический вход в KDE Plasma.'
             if 'disable-mos-appstore' in selected:
                 prompt += '\n\nКоманда setup-gia-9 удалит пакет магазина приложений МОС.'
             if full:
@@ -2233,8 +2295,13 @@ def gui(target_user, backup_session=None):
                 prompt += '\n\nОграничение сети применяется последним, после проверки готовности.'
             if not selected or not messagebox.askokcancel(title, prompt, parent=self.root):
                 return
-            payload = json.dumps({'steps': selected, 'user': configuration_user, 'allow_stop': True,
-                                  'defer_network': defer_network})
+            request = {'steps': selected, 'user': configuration_user, 'allow_stop': True, 'defer_network': defer_network}
+            if new_exam_user:
+                password_hash = self.request_exam_password()
+                if password_hash is None:
+                    return
+                request['examen_password_hash'] = password_hash
+            payload = json.dumps(request)
             self.backups_requested = False
             if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
                 self.peripherals_dialog.destroy()
@@ -2599,7 +2666,7 @@ def main():
     parser.add_argument('--discover', action='store_true', help='вывести результат поиска принтеров в JSON')
     parser.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'reboot', 'software-plan', 'software-install',
                                             'backups', 'backup-session', 'network-restore', 'network-final',
-                                            'sync-clock', 'kernel-install', 'prepare', 'app-update'),
+                                            'sync-clock', 'kernel-install', 'prepare', 'prepare-piped', 'app-update'),
                         help=argparse.SUPPRESS)
     parser.add_argument('payload', nargs='?', default='', help=argparse.SUPPRESS)
     args = parser.parse_args()

@@ -4,3 +4,5 @@ __pycache__/
 GIA-MOS12-GUI.zip
 dist/
 *.rpm
+gia-profile.json
+manual-selection.json

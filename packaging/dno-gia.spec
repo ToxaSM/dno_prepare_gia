@@ -11,7 +11,7 @@ License:        LicenseRef-DNO-IT AND MIT
 URL:            https://github.com/ToxaSM/dno_prepare_gia
 ExclusiveArch:  x86_64
 AutoReqProv:    no
-Requires:       bash, python3, tkinter3, python3-rpm, polkit, dnf
+Requires:       bash, python3, tkinter3, python3-rpm, polkit, dnf, openssl
 Requires:       setup-gia-9, mos-scanner-prepare, x11-server-xvfb, xwininfo, xauth
 Recommends:     bubblewrap
 

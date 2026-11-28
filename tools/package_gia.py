@@ -20,7 +20,8 @@ SOURCE = ('btrfs_backups.py', 'cryptopro_license.py', 'DNO_Prepare_GIA_2026_9.sh
           'release_updates.py', 'scanner.py', 'setup_actions.py', 'startup_diagnostics.py', 'user_backups.py')
 TKDND = ('libtkdnd2.9.4.so', 'pkgIndex.tcl', 'tkdnd.tcl', 'tkdnd_compat.tcl', 'tkdnd_generic.tcl',
          'tkdnd_macosx.tcl', 'tkdnd_unix.tcl', 'tkdnd_utils.tcl', 'tkdnd_windows.tcl')
-SECRET = re.compile(rb'\b[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}\b|KPLIC=|BEGIN [A-Z ]*PRIVATE KEY')
+SECRET = re.compile(rb'\b[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}\b|KPLIC=|BEGIN [A-Z ]*PRIVATE KEY'
+                    rb'|\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}')
 
 
 def content(wheel):

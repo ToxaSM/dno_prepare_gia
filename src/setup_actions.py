@@ -30,6 +30,7 @@ RULE = Path('/etc/polkit-1/rules.d/restrict_network_change.rules')
 WPA = 'wpa_supplicant.service'
 MANAGER = 'NetworkManager.service'
 EXAM_USER = 'Examen'
+SHA512_CRYPT = re.compile(r'\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}')
 LOCAL_PASSWD = Path('/etc/passwd')
 SDDM_CONFIG = Path('/etc/sddm.conf')
 PLASMA_SESSIONS = tuple(Path(path) for path in ('/usr/share/xsessions/01plasma.desktop',
@@ -105,7 +106,32 @@ def sddm_autologin_config(contents, session):
     return ''.join(output)
 
 
-def prepare_exam_user():
+def valid_exam_password_hash(value):
+    return isinstance(value, str) and SHA512_CRYPT.fullmatch(value) is not None
+
+
+def exam_password_hash(password):
+    data = password.encode('utf-8')
+    if not data or len(data) > 256 or any(separator in data for separator in (b'\n', b'\r', b'\x00')):
+        raise ValueError('Введите непустой пароль Examen длиной до 256 байт без переносов строк.')
+    result = subprocess.run(['/usr/bin/openssl', 'passwd', '-6', '-stdin'],
+                            input=data + b'\n', stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, check=True, timeout=10)
+    encoded = result.stdout.decode('ascii').strip()
+    if not valid_exam_password_hash(encoded):
+        raise RuntimeError('Не удалось сформировать хеш пароля Examen.')
+    return encoded
+
+
+def exam_user_exists():
+    try:
+        pwd.getpwnam(EXAM_USER)
+    except KeyError:
+        return False
+    return True
+
+
+def prepare_exam_user(configured_hash=None):
     with printers.locked(timeout=5):
         manager = printers.checked('systemctl', 'show', 'display-manager', '-p', 'Id', '--value').strip()
         session = next((path for path in PLASMA_SESSIONS if path.is_file()), None)
@@ -128,6 +154,9 @@ def prepare_exam_user():
             home = Path('/home') / EXAM_USER
             if home.exists() or home.is_symlink():
                 raise RuntimeError(f'Домашний каталог {home} уже существует без локальной учётной записи Examen.')
+            if configured_hash is not None and not valid_exam_password_hash(configured_hash):
+                raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
+            password_hash = configured_hash or exam_password_hash(secrets.token_urlsafe(32))
             printers.checked('useradd', '--badnames', '--create-home', '--home-dir', str(home),
                              '--shell', '/bin/bash', '--groups', 'wheel', '--', EXAM_USER)
             account = pwd.getpwnam(EXAM_USER)
@@ -137,10 +166,6 @@ def prepare_exam_user():
 
         printers.checked('usermod', '--append', '--groups', 'wheel', '--shell', '/bin/bash', '--', EXAM_USER)
         if new_account:
-            password = secrets.token_urlsafe(32)
-            password_hash = subprocess.run(['/usr/bin/openssl', 'passwd', '-6', '-stdin'], input=f'{password}\n',
-                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                           encoding='ascii', check=True, timeout=10).stdout.strip()
             subprocess.run(['/usr/sbin/chpasswd', '--encrypted'], input=f'{EXAM_USER}:{password_hash}\n',
                            encoding='ascii', check=True, timeout=10)
         new_config = sddm_autologin_config(contents, session.name)
