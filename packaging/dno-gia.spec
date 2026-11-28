@@ -21,9 +21,11 @@ environments and manage local backups on MOS Desktop 12.
 
 %install
 install -d "%{buildroot}/opt/dno-gia" "%{buildroot}%{_datadir}/applications" \
-    "%{buildroot}%{_datadir}/polkit-1/actions" "%{buildroot}%{_docdir}/dno-gia"
+    "%{buildroot}%{_datadir}/polkit-1/actions" "%{buildroot}%{_docdir}/dno-gia" "%{buildroot}%{_bindir}"
 for file in "%{runtime}"/*; do
+    [ -f "$file" ] && [ ! -L "$file" ] || continue
     case "${file##*/}" in
+        dno-gia) install -m 755 "$file" "%{buildroot}%{_bindir}/" ;;
         dno-gia.desktop) install -m 644 "$file" "%{buildroot}%{_datadir}/applications/" ;;
         ru.dno.gia.policy) install -m 644 "$file" "%{buildroot}%{_datadir}/polkit-1/actions/" ;;
         README.md|TKDND-LICENSE) install -m 644 "$file" "%{buildroot}%{_docdir}/dno-gia/" ;;
@@ -46,6 +48,7 @@ fi
 
 %files
 /opt/dno-gia
+%{_bindir}/dno-gia
 %{_datadir}/applications/dno-gia.desktop
 %{_datadir}/polkit-1/actions/ru.dno.gia.policy
 %doc %{_docdir}/dno-gia/README.md

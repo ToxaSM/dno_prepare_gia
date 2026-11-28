@@ -68,8 +68,19 @@ def query():
     return {canonical(match[0]) for match in SERIAL.finditer(output)}
 
 
-def status():
-    return {'installed': installed(), 'active': bool(query()), 'pending': PENDING.is_file()}
+def status(*, include_serial=False):
+    serials = query()
+    state = {'installed': installed(), 'active': bool(serials), 'pending': PENDING.is_file()}
+    if include_serial:
+        serial = next(iter(serials)) if len(serials) == 1 else None
+        if not serials and state['pending']:
+            try:
+                with PENDING.open(encoding='ascii') as stream:
+                    serial = parse_serial(stream.read(128))
+            except (OSError, UnicodeError, ValueError):
+                pass
+        state['serial'] = serial
+    return state
 
 
 def save(serial):

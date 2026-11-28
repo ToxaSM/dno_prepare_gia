@@ -18,17 +18,18 @@ import select
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import webbrowser
 
 import btrfs_backups
+import console
 import cryptopro_license
 import printers
 import scanner
 import exam_software
 import startup_diagnostics as diagnostics
 import ide_checks
+import preparation_profile
 import release_updates
 import setup_actions
 from user_backups import UserBackups
@@ -39,13 +40,13 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.3'
+APP_VERSION = '1.3.8'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
     'text': '#17263a', 'muted': '#53667d', 'disabled': '#627184', 'accent': '#245da0',
     'selected': '#dfedfc', 'accent_text': '#174981', 'hover': '#eaf2fa', 'green': '#08734d',
-    'green_hover': '#075d40', 'good': '#13633f', 'good_fill': '#e0f3e9', 'good_selected': '#bce3d2',
+    'green_hover': '#075d40', 'green_divider': '#349575', 'good': '#13633f', 'good_fill': '#e0f3e9', 'good_selected': '#bce3d2',
     'bad': '#9b3041', 'bad_fill': '#fbe6eb', 'bad_selected': '#f7cbd4',
     'warning': '#774d12', 'warning_fill': '#faefd8', 'warning_selected': '#f4dda9',
 }
@@ -53,7 +54,7 @@ DARK_COLORS = {
     'bg': '#111923', 'nav': '#16212d', 'panel': '#1b2735', 'field': '#15202c', 'border': '#314255',
     'text': '#eef5fc', 'muted': '#afbed0', 'disabled': '#93a3b7', 'accent': '#80bbf5',
     'selected': '#263f59', 'accent_text': '#b9dbff', 'hover': '#223347', 'green': '#206f53',
-    'green_hover': '#2a7f61', 'good': '#a8e7c5', 'good_fill': '#203e35', 'good_selected': '#305b49',
+    'green_hover': '#2a7f61', 'green_divider': '#47977a', 'good': '#a8e7c5', 'good_fill': '#203e35', 'good_selected': '#305b49',
     'bad': '#ffc0cc', 'bad_fill': '#492c3a', 'bad_selected': '#653747',
     'warning': '#f8d694', 'warning_fill': '#483b29', 'warning_selected': '#634d30',
 }
@@ -92,43 +93,42 @@ PREPARATION_GROUPS = (
 )
 CONDITIONAL_ACTIONS = {'refind': 'refind', 'google-key': 'chrome'}
 PREPARATION_ACTIONS = dict(action for _, actions in PREPARATION_GROUPS for action in actions)
+PREPARATION_STEP_LABELS = {**PREPARATION_ACTIONS,
+                           'station-written-gia9': 'Установить станцию письменного ГИА-9',
+                           'station-koge': 'Установить станцию КОГЭ'}
+EXAM_MODES = {'written': 'письменным экзаменам', 'computer': 'компьютерным экзаменам'}
+EXAM_CHOICES = {'9': 'ГИА-9', '11': 'ГИА-11', 'both': 'Оба экзамена'}
 SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
 MIN_EXAM_KERNEL = (6, 12)
 STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
-                        'app-update'}
+                        'app-update', 'auto-printer'}
+
+
+def targeted_preparation_actions(mode, level):
+    if mode not in EXAM_MODES or level not in EXAM_CHOICES:
+        raise ValueError('Неизвестный вариант подготовки к экзамену.')
+    selected = [name for name, _ in PREPARATION_GROUPS[0][1]]
+    if level != '11':
+        selected.append('station-written-gia9' if mode == 'written' else 'station-koge')
+    if level != '9':
+        selected.append('station-gia11')
+    if mode == 'computer':
+        selected.extend(name for grade, name in (('9', 'software-gia9'), ('11', 'software-gia11'))
+                        if level in (grade, 'both'))
+    selected += ['cryptopro', 'shortcuts-stations']
+    if mode == 'computer':
+        selected.append('shortcuts-ides')
+    return selected
 
 
 def read_manual_profile(path, *, with_password=False):
-    data = json.loads(path.read_text(encoding='utf-8'))
-    if (not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('actions'), list)
-            or not all(isinstance(action, str) for action in data['actions'])):
-        raise ValueError('Файл не соответствует формату профиля ручной настройки.')
-    actions = set(data['actions'])
-    if not with_password:
-        return actions
-    password_hash = data.get('examen_password_hash')
-    if password_hash is not None and not setup_actions.valid_exam_password_hash(password_hash):
-        raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
-    return actions, password_hash
+    profile = preparation_profile.read(path)
+    return (set(profile.actions), profile.password_hash) if with_password else set(profile.actions)
 
 
 def write_manual_profile(path, actions, password_hash=None):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.gia-profile-', delete=False, mode='w',
-                                         encoding='utf-8') as output:
-            temporary = Path(output.name)
-            profile = {'version': 1, 'actions': list(actions)}
-            if password_hash is not None:
-                profile['examen_password_hash'] = password_hash
-            json.dump(profile, output, ensure_ascii=False, indent=2)
-            output.write('\n')
-        temporary.replace(path)
-    finally:
-        if temporary:
-            temporary.unlink(missing_ok=True)
+    preparation_profile.write(path, preparation_profile.Profile(tuple(actions), password_hash=password_hash))
 
 
 def preparation_user(target):
@@ -142,26 +142,44 @@ def preparation_user(target):
 
 def run_preparation(request):
     selected = request.get('steps')
-    if not isinstance(selected, list) or not selected or any(not isinstance(step, str) or step not in PREPARATION_ACTIONS
+    if not isinstance(selected, list) or not selected or any(not isinstance(step, str) or step not in PREPARATION_STEP_LABELS
                                                             for step in selected):
         raise ValueError('Выберите действия подготовки к ГИА.')
+    exam_scope = request.get('exam_scope')
+    ordered = PREPARATION_ACTIONS
+    if exam_scope is not None:
+        if not isinstance(exam_scope, str) or '-' not in exam_scope:
+            raise ValueError('Неизвестная область подготовки к экзамену.')
+        ordered = targeted_preparation_actions(*exam_scope.split('-', 1))
+    if not set(selected).issubset(ordered):
+        raise ValueError('Список действий не соответствует выбранному режиму подготовки.')
     target = preparation_user(request.get('user'))
     exam_password = request.get('examen_password_hash')
     if exam_password is not None and not setup_actions.valid_exam_password_hash(exam_password):
         raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
-    plan = [(step, title) for step, title in PREPARATION_ACTIONS.items() if step in selected]
+    serial = request.get('cryptopro_serial')
+    if serial is not None:
+        if not isinstance(serial, str):
+            raise ValueError('Укажите серийный номер КриптоПро CSP.')
+        serial = cryptopro_license.parse_serial(serial)
+    plan = [(step, PREPARATION_STEP_LABELS[step]) for step in ordered if step in selected]
     plan.sort(key=lambda item: (item[0] == 'network-disable', item[0] != 'exam-user'))
     total = len(plan) + 1
     defer_network = request.get('defer_network') is True and plan[-1][0] == 'network-disable'
     if defer_network:
         plan.pop()
     stop_input = sys.stdin.fileno() if request.get('allow_stop') is True else None
+    console_mode = request.get('console') is True
 
     def report(completed, task):
-        print(PREPARATION_PROGRESS + json.dumps([completed, total, task], ensure_ascii=False), flush=True)
+        if console_mode:
+            print(f'[{completed * 100 // total:3d}%] {task}'.rstrip(), flush=True)
+        else:
+            print(PREPARATION_PROGRESS + json.dumps([completed, total, task], ensure_ascii=False), flush=True)
 
     report(0, 'Создание резервной копии Btrfs (/ и /home)')
-    print('Создание резервной копии Btrfs (/ и /home)…', flush=True)
+    if not console_mode:
+        print('Создание резервной копии Btrfs (/ и /home)…', flush=True)
     try:
         copy_id = btrfs_backups.create_before_preparation()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
@@ -181,7 +199,8 @@ def run_preparation(request):
             if not command:
                 stop_input = None
         report(index, title)
-        print(f'[{index}/{step_count}] {title}', flush=True)
+        if not console_mode:
+            print(f'[{index}/{step_count}] {title}', flush=True)
         try:
             if step == 'exam-user':
                 setup_actions.prepare_exam_user(exam_password)
@@ -201,8 +220,14 @@ def run_preparation(request):
                 setup_actions.configure_refind()
                 status = 0
             else:
+                if step == 'cryptopro' and serial:
+                    with printers.locked(timeout=5):
+                        if not cryptopro_license.query():
+                            cryptopro_license.save(serial)
                 user_args = ['--user', target] if target else []
-                status = subprocess.run(['/bin/bash', str(CORE), '--step', step, *user_args],
+                scope_args = ['--exam-scope', exam_scope] if exam_scope and step in (
+                    'shortcuts-stations', 'shortcuts-ides', 'gia-configs') else []
+                status = subprocess.run(['/bin/bash', str(CORE), '--step', step, *user_args, *scope_args],
                                         stdin=subprocess.DEVNULL).returncode
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f'Ошибка: {error}', flush=True)
@@ -237,6 +262,8 @@ def administrative(action, payload):
     elif action == 'install':
         request = json.loads(payload)
         printers.install(printers.Device(**request['device']), request['default'] is True)
+    elif action == 'auto-printer':
+        return console.configure_printer()
     elif action == 'reboot':
         with printers.locked():
             printers.checked('systemctl', 'reboot')
@@ -372,7 +399,7 @@ def serve_backup_session():
             elif request == {'action': 'host-state'}:
                 result = setup_actions.host_state()
             elif request == {'action': 'cryptopro-status'}:
-                result = cryptopro_license.status()
+                result = cryptopro_license.status(include_serial=True)
             elif request.get('action') in ('cryptopro-save', 'cryptopro-activate'):
                 with printers.locked():
                     serial = request.get('serial')
@@ -382,7 +409,7 @@ def serve_backup_session():
                         cryptopro_license.activate(serial)
                     else:
                         cryptopro_license.save(serial)
-                result = cryptopro_license.status()
+                result = cryptopro_license.status(include_serial=True)
             elif request == {'action': 'kernel-versions'}:
                 result = setup_actions.kernel_versions()
             elif request == {'action': 'reboot'}:
@@ -475,6 +502,8 @@ def gui(target_user, backup_session=None):
 
     def make_icons(root):
         paths = {
+            'scan': (((2, 7), (5, 12), (14, 12), (14, 15), (2, 15), (2, 7)),
+                     ((2, 7), (10, 2), (14, 7), (6, 11)), ((5, 13), (7, 13))),
             'home': (((2, 8), (8, 2), (14, 8)), ((4, 7), (4, 14), (12, 14), (12, 7)), ((7, 14), (7, 10), (9, 10), (9, 14))),
             'manual': (((2, 4), (14, 4)), ((2, 8), (14, 8)), ((2, 12), (14, 12)),
                        ((5, 2), (5, 6)), ((11, 6), (11, 10)), ((7, 10), (7, 14))),
@@ -483,10 +512,14 @@ def gui(target_user, backup_session=None):
             'backup': (((2, 3), (14, 3), (14, 6), (2, 6), (2, 3)), ((3, 6), (3, 14), (13, 14), (13, 6)), ((6, 9), (10, 9))),
             'log': (((4, 2), (10, 2), (13, 5), (13, 14), (4, 14), (4, 2)), ((6, 8), (11, 8)), ((6, 11), (11, 11))),
             'play': (((5, 2), (13, 8), (5, 14), (5, 2)),),
+            'chevron': (((4, 6), (8, 10), (12, 6)), ((4, 7), (8, 11), (12, 7))),
         }
         images = {}
         for name, contours in paths.items():
-            variants = (('white', '#ffffff'),) if name == 'play' else ((False, colors['muted']), (True, colors['accent_text']))
+            if name in ('play', 'chevron'):
+                variants = (('white', '#ffffff'), ('disabled', colors['disabled']))
+            else:
+                variants = ((False, colors['muted']), (True, colors['accent_text']))
             for active, tint in variants:
                 image = tk.PhotoImage(master=root, width=17, height=17)
                 for contour in contours:
@@ -509,42 +542,54 @@ def gui(target_user, backup_session=None):
         theme.theme_use('clam')
         surfaces = []
 
-        def rounded(fill, outline, radius):
+        def rounded(fill, outline, radius, *, edges='both', divider=None):
             # Tk tiles the image centre. A broad solid centre avoids per-pixel X11 copies.
             side = radius * 2 + 38
             image = tk.PhotoImage(master=root, width=side, height=side)
+            left = edges != 'right'
+            right = edges != 'left'
             for y in range(side):
                 pixels = []
                 start = None
                 for x in range(side):
-                    dx = max(radius - x, x - side + radius + 1, 0)
+                    dx = max(radius - x if left else 0, x - side + radius + 1 if right else 0, 0)
                     dy = max(radius - y, y - side + radius + 1, 0)
                     if dx * dx + dy * dy <= radius * radius:
-                        edge = x in (0, side - 1) or y in (0, side - 1) or dx * dx + dy * dy > (radius - 1) ** 2
+                        edge = ((left and x == 0) or (right and x == side - 1) or y in (0, side - 1)
+                                or dx * dx + dy * dy > (radius - 1) ** 2)
                         if start is None:
                             start = x
-                        pixels.append(outline if edge else fill)
+                        pixel = outline if edge else fill
+                        pixels.append(divider if divider and x == 0 else pixel)
                 image.put('{' + ' '.join(pixels) + '}', (start, y))
             surfaces.append(image)
             return image
 
-        def surface(style, fill, outline, radius, *states):
+        def surface(style, fill, outline, radius, *states, edges='both', divider=None):
             element = f'Dno.{style}.surface'
-            image = rounded(fill, outline, radius)
-            variants = [(state, rounded(primary, border, radius)) for state, primary, border in states]
+            image = rounded(fill, outline, radius, edges=edges, divider=divider)
+            variants = [(state, rounded(primary, border, radius, edges=edges,
+                                        divider=border if divider and state == 'disabled' else divider))
+                        for state, primary, border in states]
             size = (radius + 1) * 2
             theme.element_create(element, 'image', image, *variants, border=radius + 1,
                                  padding=0, width=size, height=size, sticky='nsew')
             return element
 
-        def button(style, fill, rim, foreground, hover, padding=(12, 7), **options):
+        def button(style, fill, rim, foreground, hover, padding=(12, 7), *,
+                   edges='both', divider=None, background=None, **options):
             element = surface(style, fill, rim, 7, ('disabled', c['field'], c['border']),
-                              ('pressed', hover, c['accent']), ('active', hover, rim), ('focus', fill, c['accent']))
+                              ('pressed', hover, c['accent']), ('active focus', hover, c['accent']),
+                              ('active', hover, rim), ('focus', fill, c['accent']), edges=edges, divider=divider)
+            widget = 'Menubutton' if style.endswith('.TMenubutton') else 'Button'
             theme.layout(style, [(element, {'sticky': 'nsew', 'children': [
-                ('Button.padding', {'sticky': 'nsew', 'children': [('Button.label', {'sticky': 'nsew'})]})
+                (f'{widget}.padding', {'sticky': 'nsew', 'children': [(f'{widget}.label', {'sticky': 'nsew'})]})
             ]})])
-            theme.configure(style, background=fill, foreground=foreground, padding=padding, **options)
-            theme.map(style, foreground=[('disabled', c['disabled'])])
+            # The transparent corners expose the widget window, not its parent.
+            canvas = background or c['bg']
+            theme.configure(style, background=canvas, foreground=foreground, padding=padding, **options)
+            theme.map(style, foreground=[('disabled', c['disabled'])],
+                      background=[('disabled', canvas), ('pressed', canvas), ('active', canvas), ('focus', canvas)])
 
         theme.configure('.', background=c['bg'], foreground=c['text'], bordercolor=c['border'],
                         lightcolor=c['border'], darkcolor=c['border'], focuscolor=c['accent'],
@@ -599,12 +644,22 @@ def gui(target_user, backup_session=None):
             ('GIA.Check.indicator', {'side': 'left', 'sticky': 'w'}),
             ('Checkbutton.focus', {'side': 'left', 'sticky': 'w', 'children': [('Checkbutton.label', {'sticky': 'nswe'})]})]})])
         button('TButton', c['panel'], c['border'], c['text'], c['hover'])
+        button('Tool.TButton', c['panel'], c['border'], c['text'], c['hover'], (8, 7))
         button('Action.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'], font=('sans-serif', 10, 'bold'))
+        button('Panel.TButton', c['panel'], c['border'], c['text'], c['hover'], background=c['panel'])
+        button('PanelAction.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'],
+               background=c['panel'], font=('sans-serif', 10, 'bold'))
+        button('Footer.TButton', c['panel'], c['border'], c['text'], c['hover'], background=c['nav'])
         button('Warn.TButton', c['panel'], c['border'], c['text'], c['warning_fill'])
         button('Danger.TButton', c['bad_fill'], c['bad_fill'], c['bad'], c['hover'])
-        button('Prepare.TButton', c['green'], c['green'], '#ffffff', c['green_hover'], (14, 10), font=('sans-serif', 10, 'bold'))
-        button('Nav.TButton', c['nav'], c['nav'], c['muted'], c['hover'], (8, 8), anchor='w')
-        button('NavActive.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'], (8, 8), anchor='w')
+        button('NavDanger.TButton', c['bad_fill'], c['bad_fill'], c['bad'], c['hover'], background=c['nav'])
+        button('Prepare.TButton', c['green'], c['green'], '#ffffff', c['green_hover'], (14, 10),
+               edges='left', font=('sans-serif', 10, 'bold'))
+        button('Prepare.TMenubutton', c['green'], c['green'], '#ffffff', c['green_hover'], (8, 10),
+               edges='right', divider=c['green_divider'])
+        button('Nav.TButton', c['nav'], c['nav'], c['muted'], c['hover'], (8, 8), background=c['nav'], anchor='w')
+        button('NavActive.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'], (8, 8),
+               background=c['nav'], anchor='w')
         root.dno_surfaces = surfaces
         root.dno_icons = make_icons(root)
         theme.configure('Treeview', background=c['field'], fieldbackground=c['field'], foreground=c['text'], rowheight=28)
@@ -679,6 +734,12 @@ def gui(target_user, backup_session=None):
             config_home = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
             self.manual_profile_path = config_home / 'dno-gia' / 'manual-selection.json'
             self.exam_password = None
+            self.profile_answers = {}
+            self.profile_crypto_serial = None
+            self.system_crypto_serial = None
+            self.preparation_answers = {}
+            self.confirming_drop = False
+            self.preparation_settings = None
             self.state_dir = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'dno-gia'
             self.environment_history_path = self.state_dir / 'ide-checks.json'
             history_error = ''
@@ -699,7 +760,7 @@ def gui(target_user, backup_session=None):
             root.iconphoto(True, self.app_icon, self.header_icon)
             self.license_drop = license_dialog.enable_drop(root)
             if self.license_drop:
-                license_dialog.target(root, self.drop_license)
+                license_dialog.target(root, self.drop_file)
 
             footer = ttk.Frame(root, padding=(12, 7), style='Footer.TFrame')
             footer.pack(side='bottom', fill='x')
@@ -720,6 +781,7 @@ def gui(target_user, backup_session=None):
             for title, icon, build in (('Главная', 'home', self.build_prepare),
                                        ('Ручная настройка', 'manual', self.build_manual),
                                        ('Принтеры', 'print', self.build_printers),
+                                       ('Сканеры', 'scan', self.build_scanners),
                                        ('Резервные копии', 'backup', self.build_backups),
                                        ('Журнал', 'log', self.build_log)):
                 page = ttk.Frame(self.tabs)
@@ -749,7 +811,8 @@ def gui(target_user, backup_session=None):
             progress_row.columnconfigure(0, weight=1)
             self.progress = ttk.Progressbar(progress_row, mode='determinate')
             self.progress.grid(row=0, column=0, sticky='ew', padx=(0, 10))
-            self.stop_preparation = ttk.Button(progress_row, text='Остановить', command=self.request_preparation_stop)
+            self.stop_preparation = ttk.Button(progress_row, text='Остановить', command=self.request_preparation_stop,
+                                               style='Footer.TButton')
             self.stop_preparation.grid(row=0, column=1)
 
             def resize_footer(event):
@@ -758,12 +821,21 @@ def gui(target_user, backup_session=None):
 
             footer.bind('<Configure>', resize_footer)
 
+            nav_padding = 8
+
             def resize_navigation(event):
+                nonlocal nav_padding
                 if event.widget == root:
                     columns = 15 if event.width < 1030 else 17
                     for button in self.nav_buttons.values():
                         if int(button['width']) != columns:
                             button.configure(width=columns)
+                    padding = 4 if event.height < 520 else 8
+                    if padding != nav_padding:
+                        nav_padding = padding
+                        style = ttk.Style()
+                        for name in ('Nav.TButton', 'NavActive.TButton', 'NavDanger.TButton'):
+                            style.configure(name, padding=(8, padding))
 
             root.bind('<Configure>', resize_navigation)
             previous = self.log_tail()
@@ -772,8 +844,7 @@ def gui(target_user, backup_session=None):
             if history_error:
                 self.append(history_error)
             try:
-                actions, self.exam_password = read_manual_profile(self.manual_profile_path, with_password=True)
-                self.set_manual_selection(actions)
+                self.apply_profile(preparation_profile.read(self.manual_profile_path))
             except FileNotFoundError:
                 pass
             except (OSError, ValueError) as error:
@@ -795,8 +866,51 @@ def gui(target_user, backup_session=None):
                 lambda serial: self.submit_license(serial, installed))
             return self.license_window
 
-        def drop_license(self, path):
+        def drop_file(self, path):
+            if Path(path).suffix.casefold() == '.json':
+                self.root.after_idle(lambda: self.start_dropped_profile(Path(path)))
+                return True
             return self.show_license().load_file(path)
+
+        def start_dropped_profile(self, path):
+            if self.confirming_drop:
+                return
+            if self.busy or self.pending_network or self.testing_environments or self.scanner_process:
+                messagebox.showinfo('Автоматическая подготовка', 'Дождитесь завершения текущей операции.', parent=self.root)
+                return
+            self.confirming_drop = True
+            try:
+                try:
+                    profile = preparation_profile.read(path)
+                    if set(profile.actions) - PREPARATION_ACTIONS.keys():
+                        raise ValueError('Профиль содержит неизвестные действия подготовки.')
+                except (OSError, ValueError, RuntimeError) as error:
+                    messagebox.showerror('Автоматическая подготовка', str(error), parent=self.root)
+                    return
+                mode = profile.mode
+                if mode is None:
+                    full = messagebox.askyesnocancel(
+                        'Режим подготовки', 'В этом профиле режим не указан. Запустить полную подготовку?\n\n'
+                        'Да — полная подготовка. Нет — действия из профиля.', parent=self.root)
+                    if full is None:
+                        return
+                    mode = 'full' if full else 'manual'
+                if mode == 'manual' and not profile.actions:
+                    messagebox.showerror('Автоматическая подготовка', 'В профиле нет действий для ручной подготовки.',
+                                         parent=self.root)
+                    return
+                full = mode == 'full'
+                detail = 'полная подготовка' if full else 'ручная подготовка'
+                note = f'Запустить автоматическую подготовку по пользовательским параметрам?\n\n{path.name} — {detail}.'
+                if profile.answers.get('network', True) and (full or 'network-disable' in profile.actions):
+                    note += '\nВ конце подготовки будет отключена сеть.'
+                if profile.answers.get('reboot', full):
+                    note += '\nПосле завершения запланирована перезагрузка.'
+                if messagebox.askyesno('Автоматическая подготовка', note, parent=self.root):
+                    profile.answers['confirm'] = True
+                    self.prepare(full=full, profile=profile, automatic=True)
+            finally:
+                self.confirming_drop = False
 
         def submit_license(self, serial, installed):
             if not backup_session:
@@ -818,13 +932,20 @@ def gui(target_user, backup_session=None):
                          lambda: backup_session.request({'action': action, 'serial': serial}), done)
 
         def show_license_state(self, state):
-            self.license_state = state
+            self.license_state = {key: value for key, value in state.items() if key != 'serial'}
+            if 'serial' in state:
+                self.system_crypto_serial = state['serial']
+                if self.system_crypto_serial and self.preparation_settings:
+                    dialog, field = self.preparation_settings
+                    if dialog.winfo_exists() and not field.get():
+                        field.set(self.system_crypto_serial)
             self.update_license_menu()
             text, style = self.license_readiness()
             self.crypto_readiness.configure(text=text, style=style)
             if not self.license_startup_checked:
                 self.license_startup_checked = True
-                if not state['active'] and not state['pending'] and not self.closing.is_set():
+                if (not state['active'] and not state['pending'] and not self.profile_crypto_serial
+                        and not self.closing.is_set()):
                     self.show_license()
 
         def update_license_menu(self):
@@ -833,7 +954,7 @@ def gui(target_user, backup_session=None):
                 self.crypto_activation.pack_forget()
                 return
             self.crypto_activation.configure(text='Активация КриптоПро' if installed else 'Лицензия КриптоПро',
-                                             style='Danger.TButton' if installed else 'Nav.TButton')
+                                             style='NavDanger.TButton' if installed else 'Nav.TButton')
             self.crypto_activation.pack(fill='x', pady=(2, 4))
 
         def license_readiness(self):
@@ -1021,10 +1142,24 @@ def gui(target_user, backup_session=None):
             viewport, tab = self.scrollable_page(tab)
             actions = ttk.Frame(tab)
             actions.pack(fill='x', pady=(0, 14))
-            self.start = ttk.Button(actions, text='Выполнить полную подготовку',
-                                    image=self.root.dno_icons['play', 'white'], compound='left',
+            primary = ttk.Frame(actions)
+            primary.grid(row=0, column=0, sticky='w', padx=(0, 8))
+            play = self.root.dno_icons['play', 'white'], 'disabled', self.root.dno_icons['play', 'disabled']
+            self.start = ttk.Button(primary, text='Выполнить полную подготовку', image=play, compound='left',
                                     command=lambda: self.prepare(full=True), style='Prepare.TButton')
-            self.start.grid(row=0, column=0, sticky='w', padx=(0, 8))
+            self.start.pack(side='left', fill='y')
+            arrow = self.root.dno_icons['chevron', 'white'], 'disabled', self.root.dno_icons['chevron', 'disabled']
+            self.preparation_menu = ttk.Menubutton(primary, image=arrow, style='Prepare.TMenubutton', takefocus=True)
+            variants = tk.Menu(self.preparation_menu, tearoff=False, background=colors['panel'],
+                               foreground=colors['text'], activebackground=colors['selected'],
+                               activeforeground=colors['accent_text'])
+            for mode, label in EXAM_MODES.items():
+                variants.add_command(label=f'Полная подготовка к {label}',
+                                     command=lambda mode=mode: self.choose_exam(mode))
+            self.preparation_menu.configure(menu=variants)
+            self.preparation_menu.pack(side='left', fill='y', padx=(0, 5))
+            ttk.Button(primary, text='⚙', width=2, style='Tool.TButton',
+                       command=self.open_preparation_settings).pack(side='left', fill='y')
             self.reboot = ttk.Button(actions, text='Перезагрузить ПК', command=self.restart, style='Warn.TButton')
             self.reboot.grid(row=0, column=2, sticky='w')
             self.prepare_scanner = ttk.Button(actions, text='Подготовить сканер для ГИА', command=self.open_scanner)
@@ -1055,12 +1190,13 @@ def gui(target_user, backup_session=None):
                 label = ttk.Label(info, text='Проверяется…', wraplength=137, style='CardMuted.TLabel')
                 label.grid(row=row, column=1, sticky='w')
                 self.network_labels[key] = label
-            self.disable_internet = ttk.Button(info, text='Отключить интернет', command=self.request_network_disable)
+            self.disable_internet = ttk.Button(info, text='Отключить интернет', command=self.request_network_disable,
+                                               style='Panel.TButton')
             self.disable_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
-            self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network)
+            self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network, style='Panel.TButton')
             self.restore_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
             self.restore_internet.grid_remove()
-            self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.synchronize_now)
+            self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.synchronize_now, style='Panel.TButton')
             self.sync_clock.grid(row=11, column=0, columnspan=2, sticky='ew', pady=2)
             self.sync_clock.grid_remove()
             release = os.uname().release
@@ -1078,7 +1214,7 @@ def gui(target_user, backup_session=None):
                     note_style = 'CardWarn.TLabel'
             ttk.Label(info, text=note, style=note_style, wraplength=260).grid(
                 row=13, column=0, columnspan=2, sticky='w', pady=(1, 4))
-            self.kernel_update = ttk.Button(info, text='Обновить ядро…', command=self.choose_kernel)
+            self.kernel_update = ttk.Button(info, text='Обновить ядро…', command=self.choose_kernel, style='Panel.TButton')
             self.kernel_update.grid(row=14, column=0, columnspan=2, sticky='ew', pady=2)
             readiness = ttk.Frame(dashboard, padding=(15, 14), style='Card.TFrame')
             readiness.grid(row=0, column=0, sticky='new', padx=(0, 12))
@@ -1118,11 +1254,11 @@ def gui(target_user, backup_session=None):
             self.readiness_remaining.grid_remove()
             controls = ttk.Frame(readiness, style='Panel.TFrame')
             controls.grid(row=15, column=0, columnspan=3, sticky='ew', pady=(7, 0))
-            ttk.Button(controls, text='Подробности', command=self.show_check_details).pack(side='left')
-            self.check_again = ttk.Button(controls, text='Перепроверить', command=self.check_readiness)
+            ttk.Button(controls, text='Подробности', command=self.show_check_details, style='Panel.TButton').pack(side='left')
+            self.check_again = ttk.Button(controls, text='Перепроверить', command=self.check_readiness, style='Panel.TButton')
             self.check_again.pack(side='right')
             self.check_programming = ttk.Button(readiness, text='Проверить среды программирования',
-                                                command=self.open_environment_checks, style='Action.TButton')
+                                                command=self.open_environment_checks, style='PanelAction.TButton')
             self.check_programming.grid(row=14, column=0, columnspan=3, sticky='w', pady=(9, 0))
 
             layout = None
@@ -1140,7 +1276,7 @@ def gui(target_user, backup_session=None):
                 usable = event.width - 8
                 stacked = usable < 750
                 secondary_width = self.reboot.winfo_reqwidth() + self.prepare_scanner.winfo_reqwidth() + 8
-                inline = usable >= self.start.winfo_reqwidth() + secondary_width + 8
+                inline = usable >= primary.winfo_reqwidth() + secondary_width + 8
                 separate = not inline and usable < secondary_width
                 next_layout = stacked, inline, separate
                 if next_layout == layout:
@@ -1150,7 +1286,7 @@ def gui(target_user, backup_session=None):
                     readiness.grid_configure(columnspan=2 if stacked else 1, padx=0 if stacked else (0, 12))
                     info.grid_configure(row=1 if stacked else 0, column=0 if stacked else 1, columnspan=2 if stacked else 1,
                                         pady=(10, 0) if stacked else 0)
-                self.start.grid_configure(columnspan=1 if inline else 3, padx=(0, 8) if inline else 0)
+                primary.grid_configure(columnspan=1 if inline else 3, padx=(0, 8) if inline else 0)
                 self.prepare_scanner.grid_configure(row=0 if inline else 1, column=1 if inline else 0,
                                                     pady=0 if inline else (7, 0), padx=0 if separate else (0, 8))
                 self.reboot.grid_configure(row=0 if inline else 2 if separate else 1,
@@ -1168,7 +1304,7 @@ def gui(target_user, backup_session=None):
             self.start_selected = ttk.Button(controls, text='Выполнить выбранное', command=self.prepare,
                                              style='Action.TButton')
             self.start_selected.pack(fill='x', pady=(0, 6))
-            ttk.Button(controls, text='Сохранить профиль…', command=self.export_manual_profile).pack(side='left', padx=(0, 6))
+            ttk.Button(controls, text='Сохранить профиль…', command=self.save_manual_profile).pack(side='left', padx=(0, 6))
             ttk.Button(controls, text='Загрузить профиль…', command=self.import_manual_profile).pack(side='left')
             self.vars = {}
             self.option_buttons = {}
@@ -1197,42 +1333,156 @@ def gui(target_user, backup_session=None):
             return [key for key in self.manual_selection()
                     if key not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[key])]
 
+        def current_profile(self):
+            return preparation_profile.Profile(tuple(self.manual_selection()), self.profile_answers.copy(),
+                                               self.exam_password, self.profile_crypto_serial)
+
+        def apply_profile(self, profile):
+            self.profile_answers = profile.answers
+            self.exam_password = profile.password_hash
+            self.profile_crypto_serial = profile.crypto_serial
+            self.set_manual_selection(profile.actions)
+
         def manual_selection_changed(self):
             try:
-                write_manual_profile(self.manual_profile_path, self.manual_selection(), self.exam_password)
+                preparation_profile.write(self.manual_profile_path, self.current_profile())
             except OSError as error:
                 self.status.set('Не удалось сохранить выбор ручной настройки.')
                 self.append(f'Ручная настройка: {error}')
             self.update_buttons()
 
-        def export_manual_profile(self):
-            path = filedialog.asksaveasfilename(title='Сохранить профиль', initialfile='gia-profile.json',
+        def export_manual_profile(self, profile=None, parent=None):
+            parent = parent or self.root
+            profile = profile or self.current_profile()
+            name = 'dno_prepare_gia_full.json' if profile.mode == 'full' else 'dno_prepare_gia_manual.json'
+            path = filedialog.asksaveasfilename(title='Сохранить профиль', initialfile=name,
                                                 defaultextension='.json', filetypes=[('Профиль ГИА', '*.json')],
-                                                parent=self.root)
+                                                parent=parent)
             if path:
                 try:
-                    write_manual_profile(Path(path), self.manual_selection(), self.exam_password)
+                    preparation_profile.write(Path(path), profile)
                 except OSError as error:
-                    messagebox.showerror('Не удалось сохранить профиль', str(error), parent=self.root)
+                    messagebox.showerror('Не удалось сохранить профиль', str(error), parent=parent)
                 else:
                     self.status.set('Профиль ручной настройки сохранён.')
+
+        def save_manual_profile(self):
+            profile = self.current_profile()
+            profile.mode = 'manual'
+            profile.answers = {}
+            selections = set(profile.actions)
+            questions = (('machine-id', 'rename'), ('exam-user', 'exam_user'), ('network-disable', 'network'))
+            for step, answer in questions:
+                if step not in selections:
+                    continue
+                decision = messagebox.askyesnocancel('Профиль ручной подготовки',
+                                                     preparation_profile.QUESTIONS[answer] + '?', parent=self.root)
+                if decision is None:
+                    return
+                profile.answers[answer] = decision
+            if profile.answers.get('exam_user') and not profile.password_hash and not setup_actions.exam_user_exists():
+                profile.password_hash = self.request_exam_password()
+                if profile.password_hash is None:
+                    return
+            if 'cryptopro' in selections:
+                profile.crypto_serial = profile.crypto_serial or self.system_crypto_serial
+                if not profile.crypto_serial:
+                    serial = simpledialog.askstring('Ключ КриптоПро', 'Введите ключ КриптоПро или оставьте поле пустым.',
+                                                      show='•', parent=self.root)
+                    if serial is None:
+                        return
+                    try:
+                        profile.crypto_serial = cryptopro_license.parse_serial(serial) if serial.strip() else None
+                    except ValueError as error:
+                        messagebox.showerror('Ключ КриптоПро', str(error), parent=self.root)
+                        return
+            else:
+                profile.crypto_serial = None
+            if selections:
+                reboot = messagebox.askyesnocancel('Профиль ручной подготовки',
+                                                    preparation_profile.QUESTIONS['reboot'] + '?', parent=self.root)
+                if reboot is None:
+                    return
+                profile.answers['reboot'] = reboot
+            self.export_manual_profile(profile)
 
         def import_manual_profile(self):
             path = filedialog.askopenfilename(title='Загрузить профиль', filetypes=[('Профиль ГИА', '*.json')],
                                              parent=self.root)
             if path:
                 try:
-                    actions, password_hash = read_manual_profile(Path(path), with_password=True)
-                    password_hash = password_hash or self.exam_password
-                    write_manual_profile(self.manual_profile_path, (key for key in self.vars if key in actions),
-                                         password_hash)
+                    profile = preparation_profile.read(Path(path))
+                    if profile.password_hash is None:
+                        profile.password_hash = self.exam_password
+                    if profile.mode == 'manual':
+                        profile.answers = self.profile_answers
+                    preparation_profile.write(self.manual_profile_path, profile)
                 except (OSError, ValueError) as error:
                     messagebox.showerror('Не удалось загрузить профиль', str(error), parent=self.root)
                 else:
-                    self.exam_password = password_hash
-                    self.set_manual_selection(actions)
+                    self.apply_profile(profile)
                     self.status.set('Профиль ручной настройки загружен.')
                     self.update_buttons()
+
+        def open_preparation_settings(self):
+            if self.preparation_settings and self.preparation_settings[0].winfo_exists():
+                self.preparation_settings[0].lift()
+                return
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Настройки полной подготовки')
+            dialog.transient(self.root)
+            dialog.grab_set()
+            panel = ttk.Frame(dialog, padding=14)
+            panel.pack(fill='both', expand=True)
+            choices = {True: 'Да', False: 'Нет', None: 'Спросить'}
+            answers = {}
+            for row, (key, title) in enumerate(preparation_profile.QUESTIONS.items()):
+                ttk.Label(panel, text=title).grid(row=row, column=0, sticky='w', padx=(0, 10), pady=3)
+                answers[key] = value = tk.StringVar(dialog, choices[self.profile_answers.get(key)])
+                ttk.Combobox(panel, textvariable=value, values=tuple(choices.values()), width=10,
+                             state='readonly').grid(row=row, column=1, sticky='ew')
+            row = len(answers)
+            password = tk.StringVar(dialog)
+            repeat = tk.StringVar(dialog)
+            serial = tk.StringVar(dialog, self.profile_crypto_serial or self.system_crypto_serial or '')
+            self.preparation_settings = dialog, serial
+            remove_password = tk.BooleanVar(dialog)
+            for offset, (label, value) in enumerate((('Новый пароль Examen', password), ('Повторите пароль Examen', repeat),
+                                                     ('Ключ КриптоПро CSP', serial))):
+                ttk.Label(panel, text=label).grid(row=row + offset, column=0, sticky='w', pady=4)
+                ttk.Entry(panel, textvariable=value, width=22, show='•').grid(row=row + offset, column=1, sticky='ew')
+            if self.exam_password:
+                ttk.Checkbutton(panel, text='Удалить сохранённый пароль Examen', variable=remove_password).grid(
+                    row=row + 3, column=0, columnspan=2, sticky='w', pady=4)
+            controls = ttk.Frame(panel)
+            controls.grid(row=row + 4, column=0, columnspan=2, sticky='e', pady=(10, 0))
+
+            def save(export=False):
+                try:
+                    profile = self.current_profile()
+                    profile.mode = 'full'
+                    profile.answers = {key: value.get() == 'Да' for key, value in answers.items()
+                                       if value.get() != 'Спросить'}
+                    if password.get() or repeat.get():
+                        if password.get() != repeat.get():
+                            raise ValueError('Пароли Examen не совпадают.')
+                        profile.password_hash = setup_actions.exam_password_hash(password.get())
+                    elif remove_password.get():
+                        profile.password_hash = None
+                    profile.crypto_serial = cryptopro_license.parse_serial(serial.get()) if serial.get().strip() else None
+                    if export:
+                        self.export_manual_profile(profile, parent=dialog)
+                        return
+                    preparation_profile.write(self.manual_profile_path, profile)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    messagebox.showerror('Настройки подготовки', str(error), parent=dialog)
+                    return
+                self.apply_profile(profile)
+                dialog.destroy()
+
+            ttk.Button(controls, text='Выгрузить JSON…', command=lambda: save(export=True)).pack(side='left', padx=(0, 6))
+            ttk.Button(controls, text='Сохранить', command=save, style='Action.TButton').pack(side='left', padx=(0, 6))
+            ttk.Button(controls, text='Отмена', command=dialog.destroy).pack(side='left')
 
         def build_printers(self, tab):
             self.printers_tab = tab
@@ -1264,10 +1514,21 @@ def gui(target_user, backup_session=None):
             self.wiki = ttk.Button(controls, text='Открыть рецепт', command=self.open_recipe)
             native = ttk.Button(controls, text='Параметры печати', command=self.open_print_settings)
             self.pack_action_rows(controls, (self.search, self.search_admin, self.add, self.wiki, native))
-            ttk.Label(tab, text='Сканеры', style='CardTitle.TLabel').pack(anchor='w', pady=(12, 3))
-            self.scanner_summary = ttk.Label(tab, text='Проверяется…', wraplength=750, style='Muted.TLabel')
+
+        def build_scanners(self, tab):
+            self.tabs.add(tab, text='Сканеры')
+            ttk.Label(tab, text='Сканеры', style='Title.TLabel').pack(anchor='w', pady=(0, 12))
+            card = ttk.Frame(tab, padding=12, style='Card.TFrame')
+            card.pack(fill='x')
+            self.scanner_summary = ttk.Label(card, text='Проверяется…', style='CardMuted.TLabel')
             self.scanner_summary.pack(anchor='w')
-            ttk.Button(tab, text='Проверить сканеры', command=self.check_scanners).pack(anchor='w', pady=(6, 0))
+            card.bind('<Configure>', lambda event: self.scanner_summary.configure(wraplength=max(1, event.width - 24)))
+            controls = ttk.Frame(tab)
+            controls.pack(fill='x', pady=(12, 0))
+            self.scanner_refresh = ttk.Button(controls, text='Проверить сканеры', command=self.check_scanners)
+            self.scanner_setup = ttk.Button(controls, text='Подготовить сканер для ГИА', command=self.open_scanner,
+                                            style='Action.TButton')
+            self.pack_action_rows(controls, (self.scanner_refresh, self.scanner_setup))
 
         def build_backups(self, tab):
             self.backups_tab = tab
@@ -1564,9 +1825,10 @@ def gui(target_user, backup_session=None):
             preparing_blocked = blocked or self.pending_network
             network_blocked = preparing_blocked or self.scanner_process or self.host_flags.get('network')
             self.disable_internet.configure(state='disabled' if network_blocked else 'normal')
-            for button in (self.start, self.reboot):
+            for button in (self.start, self.preparation_menu, self.reboot):
                 button.configure(state='disabled' if preparing_blocked else 'normal')
-            self.prepare_scanner.configure(state='disabled' if blocked or self.scanner_process else 'normal')
+            for button in (self.prepare_scanner, self.scanner_setup, self.scanner_refresh):
+                button.configure(state='disabled' if blocked or self.scanner_process else 'normal')
             has_dialog = self.environment_dialog is not None and self.environment_dialog.winfo_exists()
             can_open_checks = self.testing_environments or (self.available_environments and (has_dialog or not blocked))
             self.check_programming.configure(state='normal' if can_open_checks else 'disabled')
@@ -1784,8 +2046,7 @@ def gui(target_user, backup_session=None):
             elif kind == 'check-inventory':
                 self.satisfied_packages, installed = values
                 satisfied = self.satisfied_packages or set()
-                versions = {name: tuple(sorted(pkg.spec() for package in packages for pkg in installed.get(package, [])))
-                            for name, packages in diagnostics.TEST_PACKAGES.items() if all(p in satisfied for p in packages)}
+                versions = console.environment_versions(satisfied, installed)
                 for name in tuple(self.environment_results):
                     if name not in versions or self.environment_versions.get(name) != versions[name]:
                         self.environment_results.pop(name)
@@ -2230,28 +2491,64 @@ def gui(target_user, backup_session=None):
                 messagebox.showerror('Пароль Examen', 'Пароли не совпадают.', parent=self.root)
             try:
                 encoded = setup_actions.exam_password_hash(password)
-                write_manual_profile(self.manual_profile_path, self.manual_selection(), encoded)
+                profile = self.current_profile()
+                profile.password_hash = encoded
+                preparation_profile.write(self.manual_profile_path, profile)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 messagebox.showerror('Пароль Examen', str(error), parent=self.root)
                 return None
             self.exam_password = encoded
             return encoded
 
-        def prepare(self, full=False):
+        def choose_exam(self, mode):
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Выберите экзамен для подготовки')
+            dialog.transient(self.root)
+            dialog.resizable(False, False)
+            panel = ttk.Frame(dialog, padding=14)
+            panel.pack(fill='both', expand=True)
+            ttk.Label(panel, text=f'Полная подготовка к {EXAM_MODES[mode]}', style='CardTitle.TLabel').pack(
+                anchor='w', pady=(0, 8))
+
+            def start(level):
+                dialog.destroy()
+                self.prepare(full=True, exam=(mode, level))
+
+            for level, title in EXAM_CHOICES.items():
+                ttk.Button(panel, text=title, command=lambda level=level: start(level)).pack(fill='x', pady=2)
+            dialog.bind('<Escape>', lambda _event: dialog.destroy())
+            dialog.wait_visibility()
+            dialog.grab_set()
+            dialog.focus_set()
+
+        def prepare(self, full=False, profile=None, automatic=False, exam=None):
             if self.busy or self.testing_environments or self.pending_network:
                 return
             current_user = target_user or (pwd.getpwuid(os.getuid()).pw_name if os.getuid() != 0 else preparation_user(None))
+            overrides = profile is not None
+            profile = profile or self.current_profile()
+            answers = profile.answers.copy() if full or overrides else {}
+            if exam and exam[0] == 'computer':
+                answers.setdefault('printer', False)
+                answers.setdefault('scanner', False)
+            if automatic:
+                for key in preparation_profile.QUESTIONS:
+                    answers.setdefault(key, full or key not in ('printer', 'scanner', 'reboot'))
             if full:
-                rename = messagebox.askyesnocancel(
-                    'Имя ПК и machine-id', 'Переименовать компьютер и сменить machine-id?\n\n'
-                    'Новое имя будет сгенерировано автоматически. Для применения machine-id нужна перезагрузка.',
-                    parent=self.root)
+                rename = answers.get('rename')
+                if rename is None:
+                    rename = messagebox.askyesnocancel(
+                        'Имя ПК и machine-id', 'Переименовать компьютер и сменить machine-id?\n\n'
+                        'Новое имя будет сгенерировано автоматически. Для применения machine-id нужна перезагрузка.',
+                        parent=self.root)
                 if rename is None:
                     return
-                use_exam_user = messagebox.askyesnocancel(
-                    'Учётная запись для подготовки', 'Подготовить локальную учётную запись Examen с группой wheel и автовходом?\n\n'
-                    'Да — настроить Examen и применить к ней пользовательские настройки.\n'
-                    'Нет — применить настройки к активному пользователю.', parent=self.root)
+                use_exam_user = answers.get('exam_user')
+                if use_exam_user is None:
+                    use_exam_user = messagebox.askyesnocancel(
+                        'Учётная запись для подготовки', 'Подготовить локальную учётную запись Examen с группой wheel и автовходом?\n\n'
+                        'Да — настроить Examen и применить к ней пользовательские настройки.\n'
+                        'Нет — применить настройки к активному пользователю.', parent=self.root)
                 if use_exam_user is None:
                     return
                 if not use_exam_user and not current_user:
@@ -2264,16 +2561,26 @@ def gui(target_user, backup_session=None):
                                              'Активный графический пользователь не найден. Выберите Examen или укажите --user.',
                                              parent=self.root)
                         return
-                selected = [key for key in PREPARATION_ACTIONS
+                candidates = targeted_preparation_actions(*exam) if exam else PREPARATION_ACTIONS
+                selected = [key for key in candidates
                             if (key != 'machine-id' or rename) and (key != 'exam-user' or use_exam_user)
                             and (key not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[key]))]
             else:
-                selected = self.available_manual_selection()
+                selected = [name for name in profile.actions if name in PREPARATION_ACTIONS
+                            and (name not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[name]))]
+            for answer, step in (('rename', 'machine-id'), ('exam_user', 'exam-user'), ('network', 'network-disable')):
+                if answers.get(answer) is False and step in selected:
+                    selected.remove(step)
+            if automatic and not selected:
+                messagebox.showinfo('Автоматическая подготовка', 'В профиле нет доступных действий.', parent=self.root)
+                return
             configuration_user = setup_actions.EXAM_USER if 'exam-user' in selected else current_user
             new_exam_user = 'exam-user' in selected and not setup_actions.exam_user_exists()
             selected.sort(key=lambda key: key == 'network-disable')
             defer_network = 'network-disable' in selected
             title = 'Полная подготовка' if full else 'Выбранные действия'
+            if exam:
+                title = f'Полная подготовка к {EXAM_MODES[exam[0]]} · {EXAM_CHOICES[exam[1]]}'
             prompt = 'Сначала будет создана резервная копия Btrfs системы и /home.'
             if full:
                 prompt += f'\n\nПолная подготовка включает {len(selected)} действий. Их список есть в разделе «Ручная настройка».'
@@ -2289,19 +2596,32 @@ def gui(target_user, backup_session=None):
                 prompt += '\n\nДля Examen будет включён автоматический вход в KDE Plasma.'
             if 'disable-mos-appstore' in selected:
                 prompt += '\n\nКоманда setup-gia-9 удалит пакет магазина приложений МОС.'
-            if full:
-                prompt += '\n\nПосле основных действий можно сразу настроить принтер и сканер.'
+            equipment = [name for key, name in (('printer', 'принтер'), ('scanner', 'сканер'))
+                         if answers.get(key) is not False]
+            if full and equipment:
+                prompt += f'\n\nПосле основных действий можно сразу настроить {" и ".join(equipment)}.'
             if defer_network:
                 prompt += '\n\nОграничение сети применяется последним, после проверки готовности.'
-            if not selected or not messagebox.askokcancel(title, prompt, parent=self.root):
+            confirm = answers.get('confirm')
+            if not selected or confirm is False or (confirm is None and not messagebox.askokcancel(title, prompt, parent=self.root)):
                 return
             request = {'steps': selected, 'user': configuration_user, 'allow_stop': True, 'defer_network': defer_network}
+            if exam:
+                request['exam_scope'] = '-'.join(exam)
             if new_exam_user:
-                password_hash = self.request_exam_password()
-                if password_hash is None:
-                    return
-                request['examen_password_hash'] = password_hash
+                password_hash = profile.password_hash if automatic or answers.get('exam_user') is True else None
+                if not automatic and not password_hash:
+                    password_hash = self.request_exam_password()
+                    if password_hash is None:
+                        return
+                if password_hash:
+                    request['examen_password_hash'] = password_hash
+            serial = profile.crypto_serial or self.system_crypto_serial
+            if serial and 'cryptopro' in selected:
+                request['cryptopro_serial'] = serial
             payload = json.dumps(request)
+            self.preparation_answers = answers
+            prepare_hardware = full or (automatic and (answers.get('printer') or answers.get('scanner')))
             self.backups_requested = False
             if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
                 self.peripherals_dialog.destroy()
@@ -2313,30 +2633,53 @@ def gui(target_user, backup_session=None):
                     return
                 if defer_network and code in (0, 1, 2) and 0 < percent < 100 and not self.stop_requested:
                     self.pending_network = title, code, percent, configuration_user
-                    if full:
+                    if prepare_hardware:
                         self.status.set('Настройте оборудование или завершите подготовку.')
-                        self.offer_peripherals()
+                        self.finish_full_preparation(code)
                     else:
                         self.finish_preparation_network()
                     return
                 self.action_done(title, code)
                 if code in (0, 2) or (code == 1 and percent == 100):
-                    if full:
-                        self.offer_peripherals(lambda: self.offer_restart(code))
+                    if prepare_hardware:
+                        self.finish_full_preparation(code)
                     else:
                         self.offer_restart(code)
 
             self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload),
                          done, True, determinate=True)
 
-        def offer_peripherals(self, on_close=None):
+        def finish_full_preparation(self, code):
+            answers = self.preparation_answers
+
+            def hardware_ready(printer_code=None):
+                show_printer = answers.get('printer') is not False and printer_code != 0
+                show_scanner = answers.get('scanner') is not False
+                if show_printer or show_scanner or (self.pending_network and 'network' not in answers):
+                    self.offer_peripherals(lambda: self.offer_restart(code), show_printer, show_scanner)
+                    if answers.get('scanner') is True:
+                        self.open_scanner()
+                elif self.pending_network:
+                    self.finish_preparation_network()
+                else:
+                    self.offer_restart(code)
+
+            if answers.get('printer') is True:
+                self.execute('Автоматическая настройка принтера…', lambda: self.stream('app', 'auto-printer'),
+                             hardware_ready)
+            else:
+                hardware_ready()
+
+        def offer_peripherals(self, on_close=None, show_printer=True, show_scanner=True):
             dialog = self.peripherals_dialog = tk.Toplevel(self.root)
-            dialog.title('Настройка оборудования для ГИА')
+            dialog.title('Настройка оборудования для ГИА' if show_printer or show_scanner else 'Завершение подготовки')
             dialog.transient(self.root)
             panel = ttk.Frame(dialog, padding=14)
             panel.pack(fill='both', expand=True)
-            ttk.Label(panel, text='Подключите принтер и сканер, которые будут использоваться на экзамене.',
-                      wraplength=420).pack(anchor='w', pady=(0, 9))
+            equipment = [name for show, name in ((show_printer, 'принтер'), (show_scanner, 'сканер')) if show]
+            if equipment:
+                ttk.Label(panel, text=f'Подключите {" и ".join(equipment)} для экзамена.',
+                          wraplength=420).pack(anchor='w', pady=(0, 9))
 
             def printer():
                 if not self.busy and not self.testing_environments:
@@ -2344,15 +2687,20 @@ def gui(target_user, backup_session=None):
                     self.refresh(offer=True)
                     self.root.lift()
 
-            ttk.Button(panel, text='Настроить принтер', command=printer).pack(fill='x', pady=3)
-            ttk.Button(panel, text='Подготовить сканер для ГИА', command=self.open_scanner).pack(fill='x', pady=3)
+            if show_printer:
+                ttk.Button(panel, text='Настроить принтер', command=printer).pack(fill='x', pady=3)
+            if show_scanner:
+                ttk.Button(panel, text='Подготовить сканер для ГИА', command=self.open_scanner).pack(fill='x', pady=3)
             if self.pending_network:
                 ttk.Label(panel, text='Завершение подготовки запустит проверку готовности, затем отключит сеть, включая Ethernet.',
                           wraplength=420, style='Muted.TLabel').pack(anchor='w', pady=(7, 0))
                 ttk.Button(panel, text='Завершить подготовку', command=self.finish_preparation_network,
                            style='Action.TButton').pack(fill='x', pady=(7, 0))
-                ttk.Button(panel, text='Пропустить отключение', command=self.skip_final_network).pack(fill='x', pady=(5, 0))
-                dialog.protocol('WM_DELETE_WINDOW', self.skip_final_network)
+                if self.preparation_answers.get('network') is True:
+                    dialog.protocol('WM_DELETE_WINDOW', self.finish_preparation_network)
+                else:
+                    ttk.Button(panel, text='Пропустить отключение', command=self.skip_final_network).pack(fill='x', pady=(5, 0))
+                    dialog.protocol('WM_DELETE_WINDOW', self.skip_final_network)
             else:
                 def close():
                     dialog.destroy()
@@ -2631,7 +2979,9 @@ def gui(target_user, backup_session=None):
         def offer_restart(self, code):
             status = {0: 'Настройка завершена.', 2: 'Настройка завершена с предупреждениями.',
                       1: 'Настройка завершена с ошибками. Подробности в журнале.'}[code]
-            if messagebox.askyesno('Настройка завершена', f'{status}\n\nПерезагрузить компьютер сейчас?', parent=self.root):
+            answer = self.preparation_answers.get('reboot')
+            if (answer is True and code in (0, 2)) or (answer is None and messagebox.askyesno(
+                    'Настройка завершена', f'{status}\n\nПерезагрузить компьютер сейчас?', parent=self.root)):
                 self.reboot_now()
 
         def reboot_now(self):
@@ -2661,18 +3011,58 @@ def gui(target_user, backup_session=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Графическая подготовка ГИА на МОС12')
+    parser = argparse.ArgumentParser(description='Графическая и консольная подготовка ГИА на МОС12')
     parser.add_argument('--user', help='обычная учётная запись для настроек рабочего стола при запуске от root')
-    parser.add_argument('--discover', action='store_true', help='вывести результат поиска принтеров в JSON')
-    parser.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'reboot', 'software-plan', 'software-install',
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('-full', '-f', nargs='?', const='', metavar='ПРОФИЛЬ', help='полная подготовка, необязательный JSON или HTTPS')
+    modes.add_argument('-manual', '-m', metavar='ПРОФИЛЬ', help='выполнить действия из JSON')
+    modes.add_argument('--check-readiness', action='store_true', help='проверить готовность к экзаменам')
+    modes.add_argument('--check-ides', action='store_true', help='выполнить тесты установленных сред программирования')
+    modes.add_argument('--status', action='store_true', help='система, время, ядро, репозитории и готовность к экзаменам')
+    modes.add_argument('--discover', action='store_true', help='вывести результат поиска принтеров в JSON')
+    modes.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'auto-printer', 'reboot', 'software-plan', 'software-install',
                                             'backups', 'backup-session', 'network-restore', 'network-final',
                                             'sync-clock', 'kernel-install', 'prepare', 'prepare-piped', 'app-update'),
                         help=argparse.SUPPRESS)
+    exam_modes = parser.add_mutually_exclusive_group()
+    exam_modes.add_argument('-print', dest='exam_mode', action='store_const', const='written',
+                            help='с -full подготовить письменные экзамены')
+    exam_modes.add_argument('-comp', dest='exam_mode', action='store_const', const='computer',
+                            help='с -full подготовить компьютерные экзамены')
+    levels = parser.add_mutually_exclusive_group()
+    levels.add_argument('-9', dest='exam_level', action='store_const', const='9',
+                        help='подготовить только ГИА-9')
+    levels.add_argument('-11', dest='exam_level', action='store_const', const='11',
+                        help='подготовить только ГИА-11')
     parser.add_argument('payload', nargs='?', default='', help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    arguments = sys.argv[1:]
+    aliases = {'status': '--status', 'статус': '--status', 'readiness': '--check-readiness', 'check-ides': '--check-ides'}
+    if arguments and arguments[0] in aliases:
+        arguments = [aliases[arguments[0]], *arguments[1:]]
+    args = parser.parse_args(arguments)
+    if args.full == '' and args.payload:
+        args.full, args.payload = args.payload, ''
+    if args.exam_mode and args.full is None:
+        parser.error('-print и -comp используются с -full или -f.')
+    if args.exam_level and not args.exam_mode:
+        parser.error('-9 и -11 используются с -print или -comp.')
     try:
         if args.admin:
             return administrative(args.admin, args.payload)
+        if args.payload:
+            parser.error('Получен лишний аргумент.')
+        if args.full is not None or args.manual:
+            scope = None
+            if args.exam_mode:
+                level = args.exam_level or 'both'
+                scope = (f'{args.exam_mode}-{level}', targeted_preparation_actions(args.exam_mode, level))
+            return console.prepare(args, run_preparation, PREPARATION_ACTIONS, CONDITIONAL_ACTIONS, preparation_user,
+                                   scope=scope)
+        if args.check_ides:
+            return console.check_environments()
+        if args.status or args.check_readiness:
+            user = preparation_user(args.user) if os.geteuid() == 0 else None
+            return console.show_readiness(user, system=args.status)
         elif args.discover:
             print(printers.discovery_json(privileged=os.geteuid() == 0))
         else:
@@ -2685,6 +3075,8 @@ def main():
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ImportError) as exc:
         print(f'Ошибка: {exc}', file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 

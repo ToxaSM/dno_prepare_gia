@@ -6,3 +6,5 @@ dist/
 *.rpm
 gia-profile.json
 manual-selection.json
+dno_prepare_gia_full.json
+dno_prepare_gia_manual.json

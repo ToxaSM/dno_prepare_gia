@@ -23,7 +23,8 @@ def target(widget, on_file):
     def dropped(data):
         paths = widget.tk.splitlist(data)
         if len(paths) != 1:
-            messagebox.showerror('Лицензия КриптоПро', 'Перенесите один файл с серийным номером.', parent=widget.winfo_toplevel())
+            window = widget.winfo_toplevel()
+            window.after_idle(lambda: messagebox.showerror('Импорт файла', 'Перенесите один файл.', parent=window))
             return 'refuse_drop'
         path = paths[0]
         uri = urlsplit(path)

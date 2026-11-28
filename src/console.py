@@ -1,0 +1,190 @@
+"""Command-line preparation, diagnostics and programming environment checks."""
+
+from datetime import datetime
+import os
+from pathlib import Path
+import pwd
+import shutil
+import subprocess
+
+import cryptopro_license
+import ide_checks
+import preparation_profile
+import printers
+import scanner
+import setup_actions
+import startup_diagnostics as diagnostics
+
+
+def configure_printer():
+    devices, _ = printers.discover(privileged=True)
+    if any(device.queue for device in devices) or diagnostics.configured_printer()[0]:
+        print('Постоянная очередь печати уже настроена.', flush=True)
+        return 0
+    available = [device for device in devices if device.uri]
+    if len(available) != 1:
+        print('Для автоматической настройки требуется один обнаруженный принтер с адресом CUPS.', flush=True)
+        return 2
+    try:
+        printers.install(available[0], make_default=True)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f'Принтер: {error}', flush=True)
+        return 2
+    return 0
+
+
+def environment_versions(satisfied, installed):
+    return {name: tuple(sorted(package.spec() for key in names for package in installed.get(key, [])))
+            for name, names in diagnostics.TEST_PACKAGES.items() if all(key in satisfied for key in names)}
+
+
+def history_path(user=None):
+    if user:
+        try:
+            base = Path(pwd.getpwnam(user).pw_dir) / '.local/state'
+        except KeyError:
+            raise ValueError('Указанная учётная запись не найдена.') from None
+    else:
+        base = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+    return base / 'dno-gia' / 'ide-checks.json'
+
+
+def check_environments():
+    if os.geteuid() == 0:
+        raise RuntimeError('Запустите проверку сред от пользователя рабочего сеанса без sudo.')
+    installed, satisfied = diagnostics.inventory()
+    versions = environment_versions(satisfied, installed)
+    if not versions:
+        print('Среды программирования для проверки не установлены.')
+        return 2
+    results = {}
+
+    def report(name, state, detail):
+        label = 'Проверено' if state is True else 'Ошибка' if state is False else 'Требуется первый запуск или проверка'
+        print(f'{name}: {label}. {detail}', flush=True)
+        if state is not None:
+            results[name] = ide_checks.EnvironmentResult(versions[name], datetime.now().astimezone(), state, detail)
+
+    try:
+        ide_checks.run_checks(list(versions), report)
+    finally:
+        if results:
+            ide_checks.save_history(history_path(), results)
+    return 1 if any(record.state is False for record in results.values()) else (
+        0 if sum(record.state is True for record in results.values()) == len(versions) else 2)
+
+
+def show_readiness(user=None, *, system=False, exams=None):
+    if system:
+        os_name = next((line.split('=', 1)[1].strip('"') for line in
+                        Path('/etc/os-release').read_text(encoding='utf-8').splitlines()
+                        if line.startswith('PRETTY_NAME=')), 'Linux')
+        host = os.uname()
+        print(f'Имя ПК: {host.nodename}\nОС: {os_name}\nПользователь: {user or pwd.getpwuid(os.getuid()).pw_name}')
+        print(f'Ядро: {host.release}\nСвободно на /: {shutil.disk_usage("/").free / 2**30:.1f} ГиБ')
+        print(f'Местное время: {datetime.now().astimezone():%d.%m.%Y %H:%M:%S %Z}')
+        for title, operation in (('Интернет', diagnostics.internet), ('Репозитории МОС', diagnostics.repositories),
+                                 ('Синхронизация времени', setup_actions.time_synchronized)):
+            print(f'{title}: {diagnostics.attempt(operation)[1]}', flush=True)
+    try:
+        installed, satisfied = diagnostics.inventory()
+    except (OSError, RuntimeError, ImportError, subprocess.SubprocessError) as error:
+        print(f'Пакеты: {error}', flush=True)
+        versions, satisfied = {}, None
+    else:
+        versions = environment_versions(satisfied, installed)
+    try:
+        history = ide_checks.read_history(history_path(user))
+    except (OSError, ValueError):
+        history = {}
+    tests = {name: (record.state, record.detail) for name, record in history.items()
+             if versions.get(name) == record.versions}
+    license_state = cryptopro_license.status()
+    license_note = 'активирован' if license_state['active'] else (
+        'не активирован' if license_state['installed'] else 'не установлен')
+    print(f'\nКриптоПро CSP: {license_note}', flush=True)
+    printer = diagnostics.attempt(diagnostics.configured_printer)
+    power = diagnostics.attempt(diagnostics.power_saving)
+    results = diagnostics.exam_results(satisfied, printer, power, tests)
+    if exams:
+        results = {name: checks for name, checks in results.items() if name in exams}
+    print('Готовность к экзаменам', flush=True)
+    for exam, checks in results.items():
+        ready = all(state is True for state, _ in checks.checks)
+        print(f'\n{exam} — {"готово" if ready else "не готово"}')
+        for state, detail in checks.checks:
+            marker = '✓' if state is True else '✗' if state is False else '—'
+            print(f'  {marker} {detail}')
+    return 0 if system or all(state is True for checks in results.values() for state, _ in checks.checks) else 1
+
+
+def prepare(args, run_preparation, action_names, conditional, choose_user, *, scope=None):
+    if os.geteuid() != 0:
+        raise RuntimeError('Запустите консольную подготовку через sudo.')
+    full = args.full is not None
+    source = args.full if full else args.manual
+    profile = preparation_profile.read(source) if source else preparation_profile.Profile()
+    unknown = set(profile.actions) - set(action_names)
+    if unknown:
+        raise ValueError('Профиль содержит неизвестные действия подготовки.')
+    answers = profile.answers
+    if not answers.get('confirm', True):
+        print('Подготовка отменена ответом из профиля.')
+        return 0
+    if scope:
+        scope_id, actions = scope
+        selected = list(actions)
+    elif full:
+        host = setup_actions.host_state()
+        selected = [name for name in action_names if name not in conditional or host.get(conditional[name])]
+    else:
+        selected = list(profile.actions)
+    for answer, step in (('rename', 'machine-id'), ('exam_user', 'exam-user'), ('network', 'network-disable')):
+        if step in selected and not answers.get(answer, True):
+            selected.remove(step)
+    if not selected:
+        raise ValueError('В профиле нет действий для ручной подготовки.')
+    user = setup_actions.EXAM_USER if 'exam-user' in selected else choose_user(args.user)
+    if 'exam-user' not in selected and not user:
+        try:
+            user = setup_actions.active_graphical_user()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            user = None
+    if user and 'exam-user' not in selected:
+        history_path(user)
+    defer_network = 'network-disable' in selected
+    request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True}
+    if scope:
+        request['exam_scope'] = scope_id
+    if profile.password_hash and 'exam-user' in selected:
+        request['examen_password_hash'] = profile.password_hash
+    if profile.crypto_serial and 'cryptopro' in selected:
+        request['cryptopro_serial'] = profile.crypto_serial
+    code = run_preparation(request)
+    if code not in (0, 2):
+        return code
+
+    default_hardware = full and not (scope and scope_id.startswith('computer-'))
+    if answers.get('printer', default_hardware):
+        code = max(code, configure_printer())
+    if answers.get('scanner', default_hardware):
+        configured, detail = scanner.status()
+        print(f'Сканер: {detail}', flush=True)
+        if configured is not True:
+            print('Для настройки сканера откройте графическую утилиту mos-scanner-prepare.', flush=True)
+            code = max(code, 2)
+    if full or defer_network:
+        exams = None
+        if scope:
+            kind, level = scope_id.split('-', 1)
+            names = diagnostics.EXAMS[:2] if kind == 'written' else diagnostics.EXAMS[2:]
+            exams = names if level == 'both' else (names[0 if level == '9' else 1],)
+        show_readiness(user, exams=exams)
+    if defer_network:
+        print('Заключительный шаг — отключение сети.', flush=True)
+        setup_actions.restrict_network(user=user)
+        print('Подготовка завершена (100 %).', flush=True)
+    if answers.get('reboot', full):
+        print('Запрошена перезагрузка.', flush=True)
+        printers.checked('systemctl', 'reboot')
+    return code

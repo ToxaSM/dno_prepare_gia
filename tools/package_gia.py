@@ -15,9 +15,9 @@ WHEEL = ('https://files.pythonhosted.org/packages/08/c3/'
          'e04f004a53c00dc01126b6f998264cef672c6883c36aa4bd65845a8eb4c0/'
          'tkinterdnd2-0.4.3-py3-none-any.whl')
 WHEEL_SHA256 = '8804f5d2e2a99713ec93e85384397fec6bf66fdf2065e3750938d55018971c4a'
-SOURCE = ('btrfs_backups.py', 'cryptopro_license.py', 'DNO_Prepare_GIA_2026_9.sh', 'exam_software.py',
+SOURCE = ('btrfs_backups.py', 'console.py', 'cryptopro_license.py', 'dno-gia', 'DNO_Prepare_GIA_2026_9.sh', 'exam_software.py',
           'gia-admin', 'gia_askpass.sh', 'gia_gui.py', 'ide_checks.py', 'license_dialog.py', 'printers.py',
-          'release_updates.py', 'scanner.py', 'setup_actions.py', 'startup_diagnostics.py', 'user_backups.py')
+          'preparation_profile.py', 'release_updates.py', 'scanner.py', 'setup_actions.py', 'startup_diagnostics.py', 'user_backups.py')
 TKDND = ('libtkdnd2.9.4.so', 'pkgIndex.tcl', 'tkdnd.tcl', 'tkdnd_compat.tcl', 'tkdnd_generic.tcl',
          'tkdnd_macosx.tcl', 'tkdnd_unix.tcl', 'tkdnd_utils.tcl', 'tkdnd_windows.tcl')
 SECRET = re.compile(rb'\b[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}\b|KPLIC=|BEGIN [A-Z ]*PRIVATE KEY'
@@ -61,7 +61,7 @@ def main():
     archive = args.output / 'GIA-MOS12-GUI.zip'
     with ZipFile(archive, 'w') as bundle:
         for name, data in sorted(files.items()):
-            mode = 0o755 if name.endswith('.sh') or name == 'gia-admin' else 0o644
+            mode = 0o755 if name.endswith('.sh') or name in ('gia-admin', 'dno-gia') else 0o644
             target = runtime / name
             target.write_bytes(data)
             target.chmod(mode)

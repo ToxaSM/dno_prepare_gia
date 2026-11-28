@@ -1,0 +1,112 @@
+"""Read and write local and portable preparation profiles."""
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import cryptopro_license
+import setup_actions
+
+
+LIMIT = 64 * 1024
+QUESTIONS = {
+    'rename': 'Переименовать ПК и сменить machine-id',
+    'exam_user': 'Создать или настроить Examen',
+    'confirm': 'Начать подготовку после выбора параметров',
+    'printer': 'Настроить обнаруженный принтер',
+    'scanner': 'Настроить обнаруженный сканер',
+    'network': 'Отключить сеть в конце подготовки',
+    'reboot': 'Перезагрузить ПК по завершении',
+}
+
+
+@dataclass
+class Profile:
+    actions: tuple = ()
+    answers: dict = field(default_factory=dict)
+    password_hash: str = field(default=None, repr=False)
+    crypto_serial: str = field(default=None, repr=False)
+    mode: str = None
+
+
+class HTTPSRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != 'https':
+            raise ValueError('Перенаправление профиля должно использовать HTTPS.')
+        return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+
+def read(source):
+    location = str(source)
+    if '://' in location:
+        url = urlsplit(location)
+        if url.scheme != 'https' or not url.hostname or url.username or url.password:
+            raise ValueError('Для сетевого профиля укажите ссылку HTTPS без имени пользователя и пароля.')
+        try:
+            request = Request(location, headers={'Accept': 'application/json', 'User-Agent': 'DNO-GIA-MOS12'})
+            with build_opener(HTTPSRedirect()).open(request, timeout=15) as response:
+                data = response.read(LIMIT + 1)
+        except (URLError, TimeoutError, OSError):
+            raise RuntimeError('Не удалось загрузить профиль по HTTPS.') from None
+    else:
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('Выберите обычный файл JSON.')
+            data = stream.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError('Профиль должен быть размером до 64 КиБ.')
+    try:
+        value = json.loads(data)
+    except (UnicodeError, ValueError):
+        raise ValueError('Не удалось прочитать JSON профиля.') from None
+    if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] != 1:
+        raise ValueError('Профиль должен иметь версию 1.')
+    actions = value.get('actions', [])
+    if not isinstance(actions, list) or any(not isinstance(item, str) for item in actions):
+        raise ValueError('Список действий профиля должен быть массивом строк.')
+    answers = value.get('answers', {})
+    if not isinstance(answers, dict) or any(key not in QUESTIONS or type(answer) is not bool
+                                          for key, answer in answers.items()):
+        raise ValueError('Ответы профиля должны содержать известные параметры со значениями true или false.')
+    password = value.get('examen_password_hash')
+    if password is not None and not setup_actions.valid_exam_password_hash(password):
+        raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
+    serial = value.get('cryptopro_serial')
+    if serial is not None:
+        if not isinstance(serial, str):
+            raise ValueError('Ключ КриптоПро в профиле должен быть строкой.')
+        serial = cryptopro_license.parse_serial(serial)
+    mode = value.get('mode')
+    if mode not in (None, 'full', 'manual'):
+        raise ValueError('Неизвестный режим профиля подготовки.')
+    return Profile(tuple(dict.fromkeys(actions)), answers, password, serial, mode)
+
+
+def write(path, profile):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {'version': 1, 'actions': list(profile.actions)}
+    if profile.mode:
+        data['mode'] = profile.mode
+    if profile.answers:
+        data['answers'] = profile.answers
+    if profile.password_hash:
+        data['examen_password_hash'] = profile.password_hash
+    if profile.crypto_serial:
+        data['cryptopro_serial'] = profile.crypto_serial
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.gia-profile-', delete=False,
+                                         mode='w', encoding='utf-8') as output:
+            temporary = Path(output.name)
+            json.dump(data, output, ensure_ascii=False, indent=2)
+            output.write('\n')
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

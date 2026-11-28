@@ -31,8 +31,8 @@ if rpm -q --quiet dno-gia; then
     echo 'Установлена RPM-версия. Обновите пакет dno-gia через DNF или из приложения.' >&2
     exit 1
 fi
-for required in gia_gui.py release_updates.py cryptopro_license.py license_dialog.py exam_software.py btrfs_backups.py user_backups.py printers.py scanner.py startup_diagnostics.py ide_checks.py setup_actions.py DNO_Prepare_GIA_2026_9.sh gia_askpass.sh \
-        gia-admin dno-gia.desktop dno-gia.png dno-gia-header.png ru.dno.gia.policy; do
+for required in gia_gui.py console.py preparation_profile.py release_updates.py cryptopro_license.py license_dialog.py exam_software.py btrfs_backups.py user_backups.py printers.py scanner.py startup_diagnostics.py ide_checks.py setup_actions.py DNO_Prepare_GIA_2026_9.sh gia_askpass.sh \
+        gia-admin dno-gia dno-gia.desktop dno-gia.png dno-gia-header.png ru.dno.gia.policy; do
     [[ -f $source_dir/$required ]] || { echo "Отсутствует файл $required" >&2; exit 1; }
 done
 if ! /usr/bin/python3 -Es -c 'import tkinter, rpm' >/dev/null 2>&1; then
@@ -92,13 +92,17 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-install -m 644 -o root -g root -- "$source_dir"/{gia_gui.py,release_updates.py,cryptopro_license.py,license_dialog.py,exam_software.py,btrfs_backups.py,user_backups.py,printers.py,scanner.py,startup_diagnostics.py,ide_checks.py,setup_actions.py} "$stage/"
+install -m 644 -o root -g root -- "$source_dir"/{gia_gui.py,console.py,preparation_profile.py,release_updates.py,cryptopro_license.py,license_dialog.py,exam_software.py,btrfs_backups.py,user_backups.py,printers.py,scanner.py,startup_diagnostics.py,ide_checks.py,setup_actions.py} "$stage/"
 install -m 644 -o root -g root -- "$source_dir"/{dno-gia.png,dno-gia-header.png} "$stage/"
 install -m 644 -o root -g root -- "$source_dir"/{pkgIndex.tcl,tkdnd*.tcl,libtkdnd2.9.4.so,TKDND-LICENSE} "$stage/"
-install -m 755 -o root -g root -- "$source_dir"/{DNO_Prepare_GIA_2026_9.sh,gia_askpass.sh,gia-admin} "$stage/"
+install -m 755 -o root -g root -- "$source_dir"/{DNO_Prepare_GIA_2026_9.sh,gia_askpass.sh,gia-admin,dno-gia} "$stage/"
 app_files=("$stage"/*)
 for file in "${app_files[@]}"; do
-    destinations+=("$app_dir/${file##*/}")
+    if [[ ${file##*/} == dno-gia ]]; then
+        destinations+=(/usr/bin/dno-gia)
+    else
+        destinations+=("$app_dir/${file##*/}")
+    fi
 done
 destinations+=("$policy_file" "$menu_file")
 if [[ $update == true ]]; then

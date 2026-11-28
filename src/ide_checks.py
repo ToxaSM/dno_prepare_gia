@@ -214,7 +214,8 @@ def virtual_display(work, env):
         raise RuntimeError('Нет свободного виртуального экрана.')
     display = f':{number}'
     run(['xauth', '-f', str(auth), 'add', display, 'MIT-MAGIC-COOKIE-1', secrets.token_hex(16)], work, env)
-    server = subprocess.Popen(['Xvfb', display, '-screen', '0', '1280x900x24', '-auth', str(auth), '-nolisten', 'tcp'],
+    server = subprocess.Popen(['Xvfb', display, '-screen', '0', '1280x900x24', '-auth', str(auth), '-nolisten', 'tcp',
+                               '-noreset'],
                               cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True)
     display_env = dict(env, DISPLAY=display, XAUTHORITY=str(auth), QT_QPA_PLATFORM='xcb', GDK_BACKEND='x11',

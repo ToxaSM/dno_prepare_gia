@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 -Es /opt/dno-gia/gia_gui.py "$@"

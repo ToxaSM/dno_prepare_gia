@@ -115,6 +115,17 @@ apply_user_config() {
     local phase=$1
     shift
     local shortcuts=$1 clear=$2 automount=$3 backup=$4
+    local exam_scope=${5:-}
+    local -a station_apps=("${STATION_SHORTCUTS[@]}") config_folders=(EGKR_MSK GIA09_PPE_MSK GIA11_PPE koge Koge)
+    case $exam_scope in
+        '') ;;
+        written-9) station_apps=(GIA09_PPE_MSK); config_folders=(GIA09_PPE_MSK) ;;
+        written-11|computer-11) station_apps=(GIA11_PPE); config_folders=(GIA11_PPE) ;;
+        written-both) station_apps=(GIA09_PPE_MSK GIA11_PPE); config_folders=(GIA09_PPE_MSK GIA11_PPE) ;;
+        computer-9) station_apps=('koge|Koge'); config_folders=(koge Koge) ;;
+        computer-both) station_apps=('koge|Koge' GIA11_PPE); config_folders=(koge Koge GIA11_PPE) ;;
+        *) return 64 ;;
+    esac
     local desktop stamp config_dir folder app target backup_dir desktop_config
     if [[ $shortcuts == true || $clear == true || $backup == true ]]; then
         local backup_lock
@@ -172,12 +183,17 @@ apply_user_config() {
                 /var/lib/flatpak/exports/share/applications
             )
             case $phase in
-                stations) apps=("${STATION_SHORTCUTS[@]}") ;;
+                stations) apps=("${station_apps[@]}") ;;
                 ides) apps=("${IDE_SHORTCUTS[@]}") ;;
                 extra) apps=("${EXTRA_SHORTCUTS[@]}") ;;
                 *) apps=("${GIA_APPS[@]}") ;;
             esac
             for entry in "${apps[@]}"; do
+                if [[ $phase == ides ]]; then
+                    case "$exam_scope:$entry" in
+                        computer-9:vscode\|*|computer-9:dno-exam-eclipse\|*|computer-11:basic256) continue ;;
+                    esac
+                fi
                 IFS='|' read -ra variants <<< "$entry"
                 for app in "${variants[@]}"; do
                     for directory in "${application_dirs[@]}"; do
@@ -189,7 +205,7 @@ apply_user_config() {
                     done
                 done
             done
-            if [[ $phase == ides ]]; then
+            if [[ $phase == ides && $exam_scope != computer-9 ]]; then
                 executable=''
                 while IFS= read -r candidate; do
                     if [[ $candidate == /usr/lib/jvm/*/bin/jshell && -x $candidate ]]; then
@@ -236,7 +252,7 @@ apply_user_config() {
     if [[ $backup == true ]]; then
         echo '🧹 Резервное копирование старых конфигураций ГИА…'
         backup_dir="$config_dir/DNO_GIA_BACKUP/$stamp"
-        for folder in EGKR_MSK GIA09_PPE_MSK GIA11_PPE koge Koge; do
+        for folder in "${config_folders[@]}"; do
             if [[ -d $config_dir/$folder ]]; then
                 mkdir -p -- "$backup_dir" || return
                 mv -- "$config_dir/$folder" "$backup_dir/" || return
@@ -257,6 +273,7 @@ if [[ -z $TARGET_USER && ${PKEXEC_UID:-} =~ ^[0-9]+$ && $PKEXEC_UID != 0 ]]; the
     TARGET_USER=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
 fi
 STEP=''
+EXAM_SCOPE=''
 declare -A STEP_FUNCTIONS=(
     [sync-time]=sync_time
     [refind]=configure_refind
@@ -267,6 +284,8 @@ declare -A STEP_FUNCTIONS=(
     [cryptopro]=install_cryptopro
     [gia-packages]=install_gia_packages
     [station-gia9]=install_station_gia9
+    [station-written-gia9]=install_station_written_gia9
+    [station-koge]=install_station_koge
     [station-gia11]=install_station_gia11
     [desktop-backup]=backup_desktop
     [shortcuts]=create_shortcuts
@@ -298,6 +317,10 @@ while (( $# )); do
         --user)
             [[ $# -ge 2 && $2 =~ ^[[:alnum:]_.@][[:alnum:]_.@-]*$ ]] || exit 64
             TARGET_USER=$2
+            shift ;;
+        --exam-scope)
+            [[ $# -ge 2 && $2 =~ ^(written|computer)-(9|11|both)$ ]] || exit 64
+            EXAM_SCOPE=$2
             shift ;;
         --option)
             [[ $# -ge 2 && $2 =~ ^(EXECUTE_REFIND|CLEAR_DESKTOP|CREATE_SHORTCUTS|ENABLE_AUTOMOUNT|BACKUP_GIA_CONFIGS|RUN_SETUP_GIA_9|DISABLE_BATTERY_PM|RANDOMIZE_HOSTNAME)=(true|false)$ ]] || exit 64
@@ -368,11 +391,11 @@ run_user_config() {
 
 backup_desktop()     { run_user_config desktop false true  false false; }
 create_shortcuts()   { run_user_config desktop true  false false false; }
-create_station_shortcuts() { run_user_config stations true false false false; }
-create_ide_shortcuts()     { run_user_config ides     true false false false; }
+create_station_shortcuts() { run_user_config stations true false false false "$EXAM_SCOPE"; }
+create_ide_shortcuts()     { run_user_config ides     true false false false "$EXAM_SCOPE"; }
 create_extra_shortcuts()   { run_user_config extra    true false false false; }
 enable_automount()   { run_user_config desktop false false true  false; }
-backup_gia_configs() { run_user_config desktop false false false true; }
+backup_gia_configs() { run_user_config desktop false false false true "$EXAM_SCOPE"; }
 configure_battery()  { run_user_config battery false false false false; }
 
 disable_power_saving() {
@@ -607,6 +630,8 @@ install_gia_packages() {
 }
 
 install_station_gia9()  { install_gia_packages GIA09_PPE_MSK koge; }
+install_station_written_gia9() { install_gia_packages GIA09_PPE_MSK; }
+install_station_koge() { install_gia_packages koge; }
 install_station_gia11() { install_gia_packages GIA11_PPE; }
 
 configure_gia() {
