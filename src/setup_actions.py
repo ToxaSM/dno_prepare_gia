@@ -180,6 +180,24 @@ def time_synchronized(timeout=5):
     return synced, 'Системные часы синхронизированы.' if synced else 'Синхронизация системных часов не подтверждена.'
 
 
+def set_local_time(value):
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', value):
+        raise ValueError('Некорректный формат даты и времени.')
+    datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
+    with printers.locked(timeout=5):
+        was_enabled = printers.checked('timedatectl', 'show', '-p', 'NTP', '--value', timeout=5).strip() == 'yes'
+        if was_enabled:
+            printers.checked('timedatectl', 'set-ntp', 'false', timeout=10)
+        try:
+            printers.checked('timedatectl', 'set-time', value, timeout=10)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            if was_enabled:
+                printers.checked('timedatectl', 'set-ntp', 'true', timeout=10)
+            raise
+    print('Дата и время установлены вручную.', flush=True)
+    return 0
+
+
 def synchronize_time():
     with printers.locked(timeout=5):
         if NETWORK_STATE.exists() or not diagnostics.internet(tolerate_certificate_error=True)[0]:

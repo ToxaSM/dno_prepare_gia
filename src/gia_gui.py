@@ -22,12 +22,14 @@ import threading
 import webbrowser
 
 import btrfs_backups
+import bug_report
 import console
 import cryptopro_license
 import printers
 import scanner
 import exam_software
 import startup_diagnostics as diagnostics
+import station_versions
 import ide_checks
 import preparation_profile
 import release_updates
@@ -40,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.8'
+APP_VERSION = '1.3.9'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -102,7 +104,7 @@ SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
 MIN_EXAM_KERNEL = (6, 12)
 STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
-                        'app-update', 'auto-printer'}
+                        'app-update', 'auto-printer', 'set-clock'}
 
 
 def targeted_preparation_actions(mode, level):
@@ -279,6 +281,8 @@ def administrative(action, payload):
         setup_actions.restrict_network(user=preparation_user(json.loads(payload).get('user')))
     elif action == 'sync-clock':
         return setup_actions.synchronize_time()
+    elif action == 'set-clock':
+        return setup_actions.set_local_time(payload)
     elif action == 'kernel-install':
         return setup_actions.install_kernel(payload)
     elif action == 'prepare':
@@ -658,6 +662,7 @@ def gui(target_user, backup_session=None):
         button('Prepare.TMenubutton', c['green'], c['green'], '#ffffff', c['green_hover'], (8, 10),
                edges='right', divider=c['green_divider'])
         button('Nav.TButton', c['nav'], c['nav'], c['muted'], c['hover'], (8, 8), background=c['nav'], anchor='w')
+        button('NavIcon.TButton', c['nav'], c['nav'], c['muted'], c['hover'], (8, 8), background=c['nav'], anchor='center')
         button('NavActive.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'], (8, 8),
                background=c['nav'], anchor='w')
         root.dno_surfaces = surfaces
@@ -703,6 +708,7 @@ def gui(target_user, backup_session=None):
             self.checking = False
             self.check_pending = False
             self.startup_update_checked = False
+            self.station_check_started = False
             self.license_startup_checked = False
             self.license_window = None
             self.license_state = {'installed': cryptopro_license.installed(), 'active': None, 'pending': False}
@@ -770,7 +776,7 @@ def gui(target_user, backup_session=None):
             navigation.pack(side='left', fill='y')
             ttk.Label(navigation, text=APP_AUTHOR, style='NavBrand.TLabel').pack(anchor='w', padx=8)
             ttk.Label(navigation, text='Москва', style='NavCity.TLabel').pack(anchor='w', padx=8, pady=(1, 14))
-            ttk.Button(navigation, text='ⓘ', width=3, style='Nav.TButton', command=self.show_about).pack(
+            ttk.Button(navigation, text='ⓘ', width=3, style='NavIcon.TButton', command=self.show_about).pack(
                 side='bottom', anchor='w', pady=(8, 0))
             main = ttk.Frame(body, padding=(20, 18, 15, 10))
             main.pack(side='left', fill='both', expand=True)
@@ -834,7 +840,7 @@ def gui(target_user, backup_session=None):
                     if padding != nav_padding:
                         nav_padding = padding
                         style = ttk.Style()
-                        for name in ('Nav.TButton', 'NavActive.TButton', 'NavDanger.TButton'):
+                        for name in ('Nav.TButton', 'NavActive.TButton', 'NavDanger.TButton', 'NavIcon.TButton'):
                             style.configure(name, padding=(8, padding))
 
             root.bind('<Configure>', resize_navigation)
@@ -983,7 +989,78 @@ def gui(target_user, backup_session=None):
             self.update_check_button = ttk.Button(box, text='Проверить обновления', command=self.check_for_update)
             self.update_check_button.pack(anchor='w', fill='x', pady=(6, 0))
             self.update_check_button.configure(state='disabled' if self.update_check_running else 'normal')
+            ttk.Button(box, text='Отправить отчёт об ошибке', command=self.show_bug_report).pack(fill='x', pady=(6, 0))
             ttk.Label(box, textvariable=self.update_feedback, wraplength=315).pack(anchor='w', pady=(6, 0))
+
+        def show_bug_report(self):
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Отчёт об ошибке')
+            dialog.transient(self.about_dialog or self.root)
+            panel = ttk.Frame(dialog, padding=12)
+            panel.pack(fill='both', expand=True)
+            title = tk.StringVar(dialog)
+            ttk.Label(panel, text='Заголовок ошибки').pack(anchor='w')
+            ttk.Entry(panel, textvariable=title).pack(fill='x', pady=(2, 6))
+            ttk.Label(panel, text='Что произошло?').pack(anchor='w')
+            description = tk.Text(panel, width=55, height=4, wrap='word')
+            description.pack(fill='x', pady=(2, 6))
+            ttk.Label(panel, text='Журнал для публичного отчёта на GitHub').pack(anchor='w')
+            raw = self.log_tail() or self.log_widgets[-1].get('1.0', 'end-1c')
+            log = bug_report.redact(raw) or 'Записей нет.'
+            preview = tk.Text(panel, width=55, height=7, wrap='word')
+            preview.insert('1.0', log)
+            preview.configure(state='disabled')
+            preview.pack(fill='both', expand=True, pady=(2, 8))
+
+            def send(browser=False):
+                subject = title.get().strip()
+                detail = description.get('1.0', 'end-1c').strip()
+                if not subject or not detail or len(subject) > 150 or len(detail) > 4000:
+                    messagebox.showerror('Отчёт об ошибке', 'Укажите заголовок до 150 и описание до 4000 символов.',
+                                         parent=dialog)
+                    return
+                content = bug_report.body(APP_VERSION, detail, log)
+                if browser:
+                    from urllib.parse import urlencode
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(content)
+                    webbrowser.open(f'{release_updates.REPOSITORY_URL}/issues/new?' + urlencode({'title': subject}))
+                    messagebox.showinfo('Отчёт об ошибке', 'Текст с журналом скопирован. Вставьте его в описание в GitHub.',
+                                        parent=dialog)
+                    return
+                if self.busy or self.finalizing_network:
+                    messagebox.showinfo('Отчёт об ошибке', 'Дождитесь завершения текущей операции.', parent=dialog)
+                    return
+                submit.state(['disabled'])
+
+                def worker():
+                    try:
+                        return bug_report.submit(subject, content), ''
+                    except RuntimeError as error:
+                        return None, str(error)
+                    except (OSError, subprocess.SubprocessError):
+                        return None, 'Не удалось связаться с GitHub. Проверьте раздел Issues.'
+
+                def done(result):
+                    if not dialog.winfo_exists():
+                        return
+                    submit.state(['!disabled'])
+                    url, error = result
+                    if url:
+                        messagebox.showinfo('Отчёт отправлен', url, parent=dialog)
+                        dialog.destroy()
+                    elif error:
+                        messagebox.showerror('Отчёт об ошибке', error, parent=dialog)
+                    else:
+                        send(browser=True)
+
+                self.execute('Отправка отчёта об ошибке…', worker, done)
+
+            controls = ttk.Frame(panel)
+            controls.pack(fill='x')
+            submit = ttk.Button(controls, text='Отправить на GitHub', command=send, style='Action.TButton')
+            submit.pack(side='left', padx=(0, 6))
+            ttk.Button(controls, text='Открыть GitHub в браузере', command=lambda: send(browser=True)).pack(side='left')
 
         def check_for_update(self, automatic=False):
             if self.update_check_running:
@@ -1196,7 +1273,8 @@ def gui(target_user, backup_session=None):
             self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network, style='Panel.TButton')
             self.restore_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
             self.restore_internet.grid_remove()
-            self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.synchronize_now, style='Panel.TButton')
+            self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.choose_clock_action,
+                                         style='Panel.TButton')
             self.sync_clock.grid(row=11, column=0, columnspan=2, sticky='ew', pady=2)
             self.sync_clock.grid_remove()
             release = os.uname().release
@@ -1957,6 +2035,12 @@ def gui(target_user, backup_session=None):
                 if kind == 'app-update-result':
                     self.show_update_result(*values)
                     continue
+                if kind == 'station-versions':
+                    heading, differences = values
+                    if differences and not self.closing.is_set():
+                        self.append('\n'.join([heading, *differences]))
+                        messagebox.showwarning('Версии станций ГИА', '\n\n'.join([heading, *differences]), parent=self.root)
+                    continue
                 if kind == 'app-update-installed':
                     self.show_installed_update(*values)
                     continue
@@ -1997,6 +2081,8 @@ def gui(target_user, backup_session=None):
             self.check_results.clear()
             self.update_readiness_labels()
             self.append('Проверка готовности к экзаменам…')
+            check_stations = not self.station_check_started
+            self.station_check_started = True
 
             def work():
                 def check(key, operation):
@@ -2014,7 +2100,8 @@ def gui(target_user, backup_session=None):
                         self.post_event(('log', f'Статус лицензии КриптоПро: {error}'))
                 try:
                     check('time', setup_actions.time_synchronized)
-                    check('internet', diagnostics.internet)
+                    online = diagnostics.attempt(diagnostics.internet)
+                    self.post_event(('check-result', 'internet', online))
                     check('printer', diagnostics.configured_printer)
                     check('power', diagnostics.power_saving)
                     try:
@@ -2026,6 +2113,12 @@ def gui(target_user, backup_session=None):
                         self.post_event(('check-inventory', satisfied, installed))
                     check('repos', diagnostics.repositories)
                     check('scanner', scanner.status)
+                    if check_stations:
+                        try:
+                            note, changes = station_versions.deviations(online[0] is True)
+                            self.post_event(('station-versions', note, changes))
+                        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                            self.post_event(('log', f'Сверка версий станций: {error}'))
                 finally:
                     self.post_event(('check-done',))
 
@@ -2333,7 +2426,10 @@ def gui(target_user, backup_session=None):
             restricted = self.host_flags.get('network')
             (self.disable_internet.grid_remove if restricted else self.disable_internet.grid)()
             (self.restore_internet.grid if restricted else self.restore_internet.grid_remove)()
-            (self.sync_clock.grid if self.check_results.get('time', (None,))[0] is False else self.sync_clock.grid_remove)()
+            manual_clock = self.clock_offline()
+            self.sync_clock.configure(text='Настроить время' if manual_clock else 'Синхронизировать время')
+            (self.sync_clock.grid if manual_clock or self.check_results.get('time', (None,))[0] is False
+             else self.sync_clock.grid_remove)()
             def update(label, outcome, pending):
                 pill = {True: 'ReadyGood.TLabel', False: 'ReadyBad.TLabel', None: 'ReadyPending.TLabel'}
                 label.configure(text={True: '✓ Готово', False: '✗ Не готово', None: pending}[outcome], style=pill[outcome])
@@ -2861,6 +2957,53 @@ def gui(target_user, backup_session=None):
 
             self.execute('Восстановление сети…', restore, done, True)
 
+        def clock_offline(self):
+            return bool(self.host_flags.get('network')) or self.check_results.get('internet', (None,))[0] is False
+
+        def choose_clock_action(self):
+            if self.clock_offline():
+                self.show_manual_clock()
+            else:
+                self.synchronize_now()
+
+        def show_manual_clock(self):
+            if self.busy or self.finalizing_network:
+                return
+            now = datetime.now().astimezone()
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Настроить время')
+            dialog.transient(self.root)
+            dialog.resizable(False, False)
+            panel = ttk.Frame(dialog, padding=14)
+            panel.pack(fill='both', expand=True)
+            ttk.Label(panel, text=f'Местная дата и время · {now:%Z}').grid(
+                row=0, column=0, columnspan=6, sticky='w', pady=(0, 8))
+            fields = {}
+            items = (('day', 'День', 1, 31, 2), ('month', 'Месяц', 1, 12, 2), ('year', 'Год', 1970, 9999, 4),
+                     ('hour', 'Часы', 0, 23, 2), ('minute', 'Минуты', 0, 59, 2),
+                     ('second', 'Секунды', 0, 59, 2))
+            for column, (field, label, low, high, width) in enumerate(items):
+                ttk.Label(panel, text=label).grid(row=1, column=column, sticky='w', padx=(0, 5))
+                value = fields[field] = tk.StringVar(dialog, f'{getattr(now, field):0{width}d}')
+                ttk.Spinbox(panel, from_=low, to=high, textvariable=value, width=max(width + 1, 4),
+                            format=f'%0{width}.0f').grid(row=2, column=column, padx=(0, 5))
+
+            def apply():
+                try:
+                    chosen = datetime(**{key: int(value.get()) for key, value in fields.items()})
+                except ValueError:
+                    messagebox.showerror('Настроить время', 'Проверьте дату и время.', parent=dialog)
+                    return
+                if self.busy or self.finalizing_network:
+                    return
+                dialog.destroy()
+                self.execute('Установка даты и времени…',
+                             lambda: self.stream('app', 'set-clock', chosen.strftime('%Y-%m-%d %H:%M:%S')),
+                             lambda code: self.action_done('Настройка времени', code), True)
+
+            ttk.Button(panel, text='Применить', command=apply, style='Action.TButton').grid(
+                row=3, column=0, columnspan=6, sticky='e', pady=(12, 0))
+
         def synchronize_now(self):
             def done(code):
                 if code == setup_actions.TIME_OFFLINE:
@@ -2868,7 +3011,7 @@ def gui(target_user, backup_session=None):
                     self.check_results['internet'] = False, message
                     self.update_readiness_labels()
                     self.status.set(message)
-                    messagebox.showinfo('Синхронизация времени', message, parent=self.root)
+                    self.show_manual_clock()
                 else:
                     self.action_done('Синхронизация времени', code)
 
@@ -3022,7 +3165,7 @@ def main():
     modes.add_argument('--discover', action='store_true', help='вывести результат поиска принтеров в JSON')
     modes.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'auto-printer', 'reboot', 'software-plan', 'software-install',
                                             'backups', 'backup-session', 'network-restore', 'network-final',
-                                            'sync-clock', 'kernel-install', 'prepare', 'prepare-piped', 'app-update'),
+                                            'sync-clock', 'set-clock', 'kernel-install', 'prepare', 'prepare-piped', 'app-update'),
                         help=argparse.SUPPRESS)
     exam_modes = parser.add_mutually_exclusive_group()
     exam_modes.add_argument('-print', dest='exam_mode', action='store_const', const='written',
