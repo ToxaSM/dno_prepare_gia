@@ -53,16 +53,3 @@ jobs:
           gh release create "$tag" "$package" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Подготовка ПК к ГИА 2027 · $version" \
             --notes-file RELEASE_NOTES.md
-      - name: Удалить старые установочные ZIP из релизов
-        shell: bash
-        run: |
-          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq '.[] | .assets[] | select(.name == "GIA-MOS12-GUI.zip") | .id')
-          count=0
-          while IFS= read -r id; do
-            [[ -n "$id" ]] || continue
-            [[ "$id" =~ ^[0-9]+$ ]]
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
-            count=$((count + 1))
-          done <<< "$assets"
-          printf 'Удалено установочных ZIP: %s\n' "$count"
