@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from typing import Optional
 from urllib.error import URLError
 
 import printers
@@ -29,7 +30,7 @@ class Difference:
     expected: str
     installed: tuple
     advice: str
-    can_install: bool
+    target_version: Optional[str]
 
     @property
     def message(self):
@@ -110,15 +111,15 @@ def repository_versions(packages):
 
 def deviations(online):
     installed = installed_versions()
-    pending = []
+    stations = []
     for row in reference(online):
         actual = installed.get(row['package'], set())
-        if actual != {row['version']} and (actual or not row.get('optional', False)):
-            pending.append((row, tuple(sorted(actual))))
-    if not pending:
+        if actual or not row.get('optional', False):
+            stations.append((row, tuple(sorted(actual))))
+    if not stations:
         return []
 
-    packages = [row['package'] for row, _ in pending if row['package'] in STATION_PACKAGES]
+    packages = [row['package'] for row, _ in stations if row['package'] in STATION_PACKAGES]
     available, failure = {}, ''
     if not online:
         failure = 'Для проверки версии в репозитории нужен интернет.'
@@ -129,33 +130,33 @@ def deviations(online):
             failure = 'Не удалось проверить репозиторий МОС. Проверьте его доступность.'
 
     differences = []
-    for row, actual in pending:
+    for row, actual in stations:
         package, name, expected = row['package'], row['name'], row['version']
         candidate = available.get(package)
-        can_install = False
+        current = candidate[1] if candidate else None
+        if actual == (expected,) and (current is None or current == expected):
+            continue
+        target_version = None
         if failure:
             advice = failure
         elif not candidate:
             advice = 'Пакет не найден в подключённых репозиториях МОС.'
+        elif compare_versions(current, expected) < 0:
+            advice = (f'Версия {current} в репозитории старее версии из справочника. '
+                      'Проверьте подключённые репозитории МОС.')
+        elif any(compare_versions(version, current) > 0 for version in actual):
+            advice = f'Репозиторий МОС предлагает {current}. На ПК уже установлена более новая версия.'
+        elif current in actual:
+            advice = f'На ПК уже установлена версия {current} из репозитория МОС.'
         else:
-            current = candidate[1]
-            relation = compare_versions(current, expected)
-            if relation > 0:
-                advice = (f'В репозитории МОС доступна более новая версия {current}. '
-                          'Проверьте работоспособность репозитория или уточните в РИС ГИА, есть ли новая версия станции.')
-            elif current != expected:
-                advice = f'Версия в репозитории МОС: {current}. Требуемая версия недоступна.'
-            elif any(compare_versions(version, expected) > 0 for version in actual):
-                advice = f'Репозиторий МОС предлагает {current}. На ПК уже установлена более новая версия.'
-            else:
-                advice = f'Версия {current} доступна в репозитории МОС.'
-                can_install = True
-        differences.append(Difference(package, name, expected, actual, advice, can_install))
+            advice = f'Версия {current} доступна в репозитории МОС.'
+            target_version = current
+        differences.append(Difference(package, name, expected, actual, advice, target_version))
     return differences
 
 
 def install_station(package, expected):
-    if package not in STATION_PACKAGES or not VERSION.fullmatch(expected):
+    if package not in STATION_PACKAGES or not PACKAGE.fullmatch(expected):
         raise ValueError('Недопустимый пакет станции или версия.')
     with printers.locked():
         candidate = repository_versions([package]).get(package)

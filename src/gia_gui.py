@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.10'
+APP_VERSION = '1.3.11'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -2094,8 +2094,9 @@ def gui(target_user, backup_session=None):
             def install(station):
                 if self.busy or self.finalizing_network:
                     return
-                label = f'Станция {station.name} {station.expected}'
-                question = f'Установить версию {station.expected} станции {station.name} из репозитория МОС?'
+                version = station.target_version
+                label = f'Станция {station.name} {version}'
+                question = f'Установить версию {version} станции {station.name} из репозитория МОС?'
                 if not messagebox.askokcancel(label, question, parent=dialog):
                     return
 
@@ -2107,7 +2108,7 @@ def gui(target_user, backup_session=None):
                     self.action_done(label, code)
 
                 self.execute(f'{label} — установка…',
-                             lambda: self.stream('app', 'station-install', f'{station.package}/{station.expected}'),
+                             lambda: self.stream('app', 'station-install', f'{station.package}/{version}'),
                              done)
 
             for index, station in enumerate(differences):
@@ -2116,7 +2117,7 @@ def gui(target_user, backup_session=None):
                 frame.grid(row=index, column=0, sticky='ew', pady=(0, 8))
                 ttk.Label(frame, text=station.message, wraplength=wrap).pack(anchor='w')
                 ttk.Label(frame, text=station.advice, style='Muted.TLabel', wraplength=wrap).pack(anchor='w')
-                if station.can_install:
+                if station.target_version:
                     ttk.Button(panel, text='Обновить' if station.installed else 'Установить',
                                style='Action.TButton', command=lambda row=station: install(row)).grid(
                                    row=index, column=1, padx=(8, 0), pady=(0, 8))
