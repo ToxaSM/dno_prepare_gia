@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.9'
+APP_VERSION = '1.3.10'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -104,7 +104,7 @@ SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
 MIN_EXAM_KERNEL = (6, 12)
 STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
-                        'app-update', 'auto-printer', 'set-clock'}
+                        'app-update', 'auto-printer', 'set-clock', 'station-install'}
 
 
 def targeted_preparation_actions(mode, level):
@@ -285,6 +285,9 @@ def administrative(action, payload):
         return setup_actions.set_local_time(payload)
     elif action == 'kernel-install':
         return setup_actions.install_kernel(payload)
+    elif action == 'station-install':
+        package, _, version = payload.partition('/')
+        return station_versions.install_station(package, version)
     elif action == 'prepare':
         return run_preparation(json.loads(payload))
     elif action == 'prepare-piped':
@@ -709,6 +712,7 @@ def gui(target_user, backup_session=None):
             self.check_pending = False
             self.startup_update_checked = False
             self.station_check_started = False
+            self.station_dialog = None
             self.license_startup_checked = False
             self.license_window = None
             self.license_state = {'installed': cryptopro_license.installed(), 'active': None, 'pending': False}
@@ -1333,7 +1337,8 @@ def gui(target_user, backup_session=None):
             controls = ttk.Frame(readiness, style='Panel.TFrame')
             controls.grid(row=15, column=0, columnspan=3, sticky='ew', pady=(7, 0))
             ttk.Button(controls, text='Подробности', command=self.show_check_details, style='Panel.TButton').pack(side='left')
-            self.check_again = ttk.Button(controls, text='Перепроверить', command=self.check_readiness, style='Panel.TButton')
+            self.check_again = ttk.Button(controls, text='Перепроверить', command=self.recheck_station_versions,
+                                          style='Panel.TButton')
             self.check_again.pack(side='right')
             self.check_programming = ttk.Button(readiness, text='Проверить среды программирования',
                                                 command=self.open_environment_checks, style='PanelAction.TButton')
@@ -2036,10 +2041,9 @@ def gui(target_user, backup_session=None):
                     self.show_update_result(*values)
                     continue
                 if kind == 'station-versions':
-                    heading, differences = values
+                    differences = values[0]
                     if differences and not self.closing.is_set():
-                        self.append('\n'.join([heading, *differences]))
-                        messagebox.showwarning('Версии станций ГИА', '\n\n'.join([heading, *differences]), parent=self.root)
+                        self.show_station_versions(differences)
                     continue
                 if kind == 'app-update-installed':
                     self.show_installed_update(*values)
@@ -2071,6 +2075,56 @@ def gui(target_user, backup_session=None):
                     self.show_pending_network_progress()
                 self.update_buttons()
                 self.highlight_section()
+
+        def recheck_station_versions(self):
+            if self.station_dialog is not None and self.station_dialog.winfo_exists():
+                self.station_dialog.destroy()
+            self.station_check_started = False
+            self.check_readiness()
+
+        def show_station_versions(self, differences):
+            dialog = self.station_dialog = tk.Toplevel(self.root)
+            dialog.title('Версии станций ГИА')
+            dialog.transient(self.root)
+            panel = ttk.Frame(dialog, padding=12)
+            panel.pack(fill='both', expand=True)
+            panel.columnconfigure(0, weight=1)
+            wrap = min(490, max(200, dialog.winfo_screenwidth() - 155))
+
+            def install(station):
+                if self.busy or self.finalizing_network:
+                    return
+                label = f'Станция {station.name} {station.expected}'
+                question = f'Установить версию {station.expected} станции {station.name} из репозитория МОС?'
+                if not messagebox.askokcancel(label, question, parent=dialog):
+                    return
+
+                def done(code):
+                    if code == 0:
+                        if dialog.winfo_exists():
+                            dialog.destroy()
+                        self.station_check_started = False
+                    self.action_done(label, code)
+
+                self.execute(f'{label} — установка…',
+                             lambda: self.stream('app', 'station-install', f'{station.package}/{station.expected}'),
+                             done)
+
+            for index, station in enumerate(differences):
+                self.append(f'{station.message} {station.advice}')
+                frame = ttk.Frame(panel)
+                frame.grid(row=index, column=0, sticky='ew', pady=(0, 8))
+                ttk.Label(frame, text=station.message, wraplength=wrap).pack(anchor='w')
+                ttk.Label(frame, text=station.advice, style='Muted.TLabel', wraplength=wrap).pack(anchor='w')
+                if station.can_install:
+                    ttk.Button(panel, text='Обновить' if station.installed else 'Установить',
+                               style='Action.TButton', command=lambda row=station: install(row)).grid(
+                                   row=index, column=1, padx=(8, 0), pady=(0, 8))
+
+            controls = ttk.Frame(panel)
+            controls.grid(row=len(differences), column=0, columnspan=2, sticky='e', pady=(4, 0))
+            ttk.Button(controls, text='Перепроверить', command=self.recheck_station_versions).pack(side='left', padx=(0, 6))
+            ttk.Button(controls, text='Закрыть', command=dialog.destroy).pack(side='left')
 
         def check_readiness(self):
             if self.checking:
@@ -2115,8 +2169,7 @@ def gui(target_user, backup_session=None):
                     check('scanner', scanner.status)
                     if check_stations:
                         try:
-                            note, changes = station_versions.deviations(online[0] is True)
-                            self.post_event(('station-versions', note, changes))
+                            self.post_event(('station-versions', station_versions.deviations(online[0] is True)))
                         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
                             self.post_event(('log', f'Сверка версий станций: {error}'))
                 finally:
@@ -3165,7 +3218,8 @@ def main():
     modes.add_argument('--discover', action='store_true', help='вывести результат поиска принтеров в JSON')
     modes.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'auto-printer', 'reboot', 'software-plan', 'software-install',
                                             'backups', 'backup-session', 'network-restore', 'network-final',
-                                            'sync-clock', 'set-clock', 'kernel-install', 'prepare', 'prepare-piped', 'app-update'),
+                                            'sync-clock', 'set-clock', 'kernel-install', 'prepare', 'prepare-piped',
+                                            'app-update', 'station-install'),
                         help=argparse.SUPPRESS)
     exam_modes = parser.add_mutually_exclusive_group()
     exam_modes.add_argument('-print', dest='exam_mode', action='store_const', const='written',
