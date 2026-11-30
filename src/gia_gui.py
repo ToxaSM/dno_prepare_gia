@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.11'
+APP_VERSION = '1.3.12'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -607,7 +607,7 @@ def gui(target_user, backup_session=None):
         theme.configure('Divider.TFrame', background=c['border'])
         card = surface('Card', c['panel'], c['border'], 11)
         theme.layout('Card.TFrame', [(card, {'sticky': 'nsew'})])
-        theme.configure('Card.TFrame', background=c['panel'])
+        theme.configure('Card.TFrame', background=c['bg'])
         theme.configure('Footer.TFrame', background=c['nav'])
         theme.configure('Footer.TLabel', background=c['nav'], foreground=c['muted'])
         theme.configure('TLabel', background=c['bg'], foreground=c['text'])
@@ -629,7 +629,7 @@ def gui(target_user, backup_session=None):
             theme.layout(style, [(element, {'sticky': 'nsew', 'children': [
                 ('Label.padding', {'sticky': 'nsew', 'children': [('Label.label', {'sticky': 'w'})]})
             ]})])
-            theme.configure(style, background=c[fill], foreground=c[ink], padding=(6, 3), font=('sans-serif', 9, 'bold'))
+            theme.configure(style, background=c['panel'], foreground=c[ink], padding=(6, 3), font=('sans-serif', 9, 'bold'))
         theme.configure('TCheckbutton', background=c['panel'], foreground=c['text'], indicatorcolor=c['field'])
         theme.map('TCheckbutton', foreground=[('disabled', c['disabled'])],
                   indicatorcolor=[('selected', c['accent']), ('disabled', c['field'])], background=[('active', c['panel'])])
@@ -811,23 +811,38 @@ def gui(target_user, backup_session=None):
             self.current_task = tk.StringVar()
             status_label = ttk.Label(footer, textvariable=self.status, style='Footer.TLabel')
             status_label.pack(fill='x')
-            task_row = ttk.Frame(footer, style='Footer.TFrame')
-            task_row.pack(fill='x', pady=(3, 0))
-            ttk.Label(task_row, textvariable=self.progress_percent, style='Footer.TLabel', width=7).pack(side='left')
-            task_label = ttk.Label(task_row, textvariable=self.current_task, style='Footer.TLabel')
-            task_label.pack(side='left', fill='x', expand=True)
+            task_label = ttk.Label(footer, textvariable=self.current_task, style='Footer.TLabel')
             progress_row = ttk.Frame(footer, style='Footer.TFrame')
             progress_row.pack(fill='x', pady=(4, 1))
             progress_row.columnconfigure(0, weight=1)
             self.progress = ttk.Progressbar(progress_row, mode='determinate')
             self.progress.grid(row=0, column=0, sticky='ew', padx=(0, 10))
+            percent_label = ttk.Label(progress_row, textvariable=self.progress_percent, style='Footer.TLabel')
+            percent_label.grid(row=0, column=1, padx=(0, 10))
+            percent_label.grid_remove()
             self.stop_preparation = ttk.Button(progress_row, text='Остановить', command=self.request_preparation_stop,
                                                style='Footer.TButton')
-            self.stop_preparation.grid(row=0, column=1)
+            self.stop_preparation.grid(row=0, column=2)
+
+            def show_task(*_):
+                if self.current_task.get():
+                    task_label.pack(fill='x', pady=(3, 0), before=progress_row)
+                else:
+                    task_label.pack_forget()
+
+            def show_percent(*_):
+                if self.progress_percent.get():
+                    percent_label.grid()
+                else:
+                    percent_label.grid_remove()
+
+            self.current_task.trace_add('write', show_task)
+            self.progress_percent.trace_add('write', show_percent)
 
             def resize_footer(event):
-                status_label.configure(wraplength=event.width - 24)
-                task_label.configure(wraplength=max(100, event.width - 80))
+                wrap = max(1, event.width - 24)
+                status_label.configure(wraplength=wrap)
+                task_label.configure(wraplength=wrap)
 
             footer.bind('<Configure>', resize_footer)
 
@@ -1621,25 +1636,8 @@ def gui(target_user, backup_session=None):
             self.backup_tabs.pack(fill='both', expand=True)
             tab = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
             self.backup_tabs.add(tab, text='Снимки Btrfs')
-            ttk.Label(tab, text='Снимки системы (/) и домашнего раздела (/home)',
-                      style='Muted.TLabel').pack(anchor='w', pady=(2, 12))
-            card = ttk.Frame(tab, padding=10, style='Card.TFrame')
-            card.pack(fill='both', expand=True)
-            table = ttk.Frame(card)
-            table.pack(fill='both', expand=True)
-            self.backup_tree = ttk.Treeview(table, columns=('date', 'volumes', 'reason'), show='headings', selectmode='browse')
-            for column, name, width in (('date', 'Дата и время', 200), ('volumes', 'Подтома', 115), ('reason', 'Создание', 215)):
-                self.backup_tree.heading(column, text=name)
-                self.backup_tree.column(column, width=width, minwidth=95)
-            scrollbar = ttk.Scrollbar(table, orient='vertical', command=self.backup_tree.yview)
-            self.backup_tree.configure(yscrollcommand=scrollbar.set)
-            self.backup_tree.pack(side='left', fill='both', expand=True)
-            scrollbar.pack(side='right', fill='y')
-            self.backup_tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
-            self.backup_summary = tk.StringVar(value='Обновите список, чтобы загрузить данные Btrfs.')
-            ttk.Label(card, textvariable=self.backup_summary, style='CardMuted.TLabel', wraplength=740).pack(anchor='w', pady=(7, 0))
             buttons = ttk.Frame(tab)
-            buttons.pack(fill='x', pady=(10, 0))
+            buttons.pack(side='bottom', fill='x', pady=(7, 0))
             self.backup_refresh = ttk.Button(buttons, text='Обновить', command=lambda: self.backup_request('list'))
             self.backup_create = ttk.Button(buttons, text='Создать копию', command=lambda: self.backup_request('create'),
                                             style='Action.TButton')
@@ -1647,35 +1645,86 @@ def gui(target_user, backup_session=None):
             self.backup_delete = ttk.Button(buttons, text='Удалить…', command=self.confirm_backup_delete,
                                             style='Danger.TButton')
             self.pack_action_rows(buttons, (self.backup_refresh, self.backup_create, self.backup_restore, self.backup_delete))
+            description = ttk.Label(tab, text='Снимки системы (/) и домашнего раздела (/home)', style='Muted.TLabel')
+            description.pack(anchor='w', pady=(2, 8))
+            tab.bind('<Configure>', lambda event: description.configure(wraplength=max(1, event.width - 6)))
+            card = ttk.Frame(tab, padding=10, style='Card.TFrame')
+            card.pack(fill='both', expand=True)
+            self.backup_summary = tk.StringVar(value='Обновите список, чтобы загрузить данные Btrfs.')
+            summary = ttk.Label(card, textvariable=self.backup_summary, style='CardMuted.TLabel')
+            summary.pack(side='bottom', anchor='w', pady=(7, 0))
+            card.bind('<Configure>', lambda event: summary.configure(wraplength=max(1, event.width - 20)))
+            table = ttk.Frame(card, style='Panel.TFrame')
+            table.pack(fill='both', expand=True)
+            self.backup_tree = ttk.Treeview(table, columns=('date', 'volumes', 'reason'), show='headings', selectmode='browse')
+            for column, name, width, minimum in (('date', 'Дата и время', 200, 165),
+                                                 ('volumes', 'Подтома', 115, 85),
+                                                 ('reason', 'Создание', 215, 155)):
+                self.backup_tree.heading(column, text=name)
+                self.backup_tree.column(column, width=width, minwidth=minimum)
+            self.place_backup_tree(table, self.backup_tree)
+            self.backup_tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
             self.build_file_backups('desktop', 'Копии рабочего стола', (('date', 'Дата и время'),))
             self.build_file_backups('configs', 'Копии конфигураций ГИА',
                                     (('date', 'Дата и время'), ('program', 'Программа')))
             self.backup_tabs.bind('<<NotebookTabChanged>>', self.on_backup_tab_changed)
+            tabs = self.backup_tabs.tabs()
+            captions = [self.backup_tabs.tab(page, 'text') for page in tabs]
+            compact = False
+
+            def resize_backup_tabs(event):
+                nonlocal compact
+                narrow = event.width < 530
+                if narrow != compact:
+                    compact = narrow
+                    texts = ('Btrfs', 'Рабочий стол', 'Конфигурации ГИА') if compact else captions
+                    for page, caption in zip(tabs, texts):
+                        self.backup_tabs.tab(page, text=caption)
+
+            self.backup_tabs.bind('<Configure>', resize_backup_tabs)
 
         def build_file_backups(self, kind, title, columns):
             page = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
             self.backup_tabs.add(page, text=title)
+            buttons = ttk.Frame(page)
+            buttons.pack(side='bottom', fill='x', pady=(7, 0))
+            refresh = ttk.Button(buttons, text='Обновить', command=lambda: self.refresh_file_backups(kind))
+            restore = ttk.Button(buttons, text='Восстановить…', command=lambda: self.restore_file_backup(kind))
+            self.pack_action_rows(buttons, (refresh, restore))
             card = ttk.Frame(page, padding=10, style='Card.TFrame')
             card.pack(fill='both', expand=True)
-            table = ttk.Frame(card)
+            summary = tk.StringVar()
+            summary_label = ttk.Label(card, textvariable=summary, style='CardMuted.TLabel')
+            summary_label.pack(side='bottom', anchor='w', pady=(7, 0))
+            card.bind('<Configure>', lambda event: summary_label.configure(wraplength=max(1, event.width - 20)))
+            table = ttk.Frame(card, style='Panel.TFrame')
             table.pack(fill='both', expand=True)
             tree = ttk.Treeview(table, columns=[key for key, _ in columns], show='headings', selectmode='browse')
             for key, label in columns:
                 tree.heading(key, text=label)
-            scroll = ttk.Scrollbar(table, orient='vertical', command=tree.yview)
-            tree.configure(yscrollcommand=scroll.set)
-            tree.pack(side='left', fill='both', expand=True)
-            scroll.pack(side='right', fill='y')
+                tree.column(key, minwidth=165 if key == 'date' else 155)
+            self.place_backup_tree(table, tree)
             tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
-            summary = tk.StringVar()
-            ttk.Label(card, textvariable=summary, style='CardMuted.TLabel').pack(anchor='w', pady=(7, 0))
-            buttons = ttk.Frame(page)
-            buttons.pack(fill='x', pady=(10, 0))
-            refresh = ttk.Button(buttons, text='Обновить', command=lambda: self.refresh_file_backups(kind))
-            restore = ttk.Button(buttons, text='Восстановить…', command=lambda: self.restore_file_backup(kind))
-            refresh.pack(side='left', padx=(0, 7))
-            restore.pack(side='left')
             self.file_backup_tables[kind] = page, tree, summary, {}, refresh, restore
+
+        def place_backup_tree(self, table, tree):
+            table.columnconfigure(0, weight=1)
+            table.rowconfigure(0, weight=1)
+            tree.grid(row=0, column=0, sticky='nsew')
+            vertical = ttk.Scrollbar(table, orient='vertical', command=tree.yview)
+            vertical.grid(row=0, column=1, sticky='ns')
+            horizontal = ttk.Scrollbar(table, orient='horizontal', command=tree.xview)
+            horizontal.grid(row=1, column=0, sticky='ew')
+            horizontal.grid_remove()
+
+            def scroll_width(first, last):
+                horizontal.set(first, last)
+                if float(first) > 0 or float(last) < 1:
+                    horizontal.grid()
+                else:
+                    horizontal.grid_remove()
+
+            tree.configure(yscrollcommand=vertical.set, xscrollcommand=scroll_width)
 
         def refresh_file_backups(self, kind):
             _, tree, summary, rows, _, _ = self.file_backup_tables[kind]
