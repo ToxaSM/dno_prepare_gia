@@ -17,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 TOOL = Path('/opt/cprocsp/sbin/amd64/cpconfig')
+CSPTEST = Path('/opt/cprocsp/bin/amd64/csptest')
 PENDING = Path('/var/lib/dno-gia/cryptopro-license')
 SERIAL = re.compile(r'(?<![A-Za-z0-9])(?:[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}|[A-Z0-9]{25})(?![A-Za-z0-9])')
 LIMIT = 64 * 1024
@@ -194,6 +195,43 @@ def installed_packages():
     return [name for name, version, _ in RPM_PACKAGES if (name, version) in system]
 
 
+def missing_package_files(packages):
+    import printers
+
+    if not packages:
+        return []
+    specs = [f'{name}-{version}' for name, version, _ in RPM_PACKAGES if name in packages]
+    query = '[%{=NAME}\t%{FILENAMES}\t%{FILEFLAGS:fflags}\t%{FILESTATES}\n]'
+    rows = printers.checked('/usr/bin/rpm', '-q', '--qf', query, *specs).splitlines()
+    executables = {str(TOOL), str(CSPTEST)}
+    damaged = set()
+    for row in rows:
+        name, path, flags, state = row.split('\t', 3)
+        if state == '0' and 'g' not in flags and 'm' not in flags and (
+                not os.path.lexists(path) or (path in executables and not os.access(path, os.X_OK))):
+            damaged.add(name)
+    return sorted(damaged)
+
+
+def bundle_health():
+    packages = installed_packages()
+    return {'packages': packages, 'damaged': missing_package_files(packages)}
+
+
+def installer_source(value):
+    value = value.strip()
+    if '://' in value:
+        return {'cryptopro_installer_url': installer_url(value)}
+    if value:
+        try:
+            path = Path(value).expanduser().resolve()
+            if path.is_file():
+                return {'cryptopro_installer_path': str(path)}
+        except (OSError, RuntimeError, ValueError):
+            pass
+    raise ValueError('Укажите путь к архиву установки или HTTPS-ссылку.')
+
+
 def install_bundle(report, *, path=None, url=None, serial=None):
     import printers
 
@@ -213,13 +251,22 @@ def install_bundle(report, *, path=None, url=None, serial=None):
         destination = Path(folder)
         archive_serial = from_install_archive(source, destination)
         key = parse_serial(serial) if serial else archive_serial
+        packages = {name: str(destination / f'{name}-{version}.rpm') for name, version, _ in RPM_PACKAGES}
         with printers.locked():
             report(2, 'Установка пакетов КриптоПро')
-            if len(installed_packages()) != len(RPM_PACKAGES):
-                packages = [str(destination / f'{name}-{version}.rpm') for name, version, _ in RPM_PACKAGES]
-                subprocess.run(['/usr/bin/dnf', '-y', 'install', *packages], check=True, stdin=subprocess.DEVNULL)
-                if len(installed_packages()) != len(RPM_PACKAGES):
+            installed = installed_packages()
+            if len(installed) != len(packages):
+                subprocess.run(['/usr/bin/dnf', '-y', 'install', *packages.values()], check=True, stdin=subprocess.DEVNULL)
+                installed = installed_packages()
+                if len(installed) != len(packages):
                     raise RuntimeError('После установки найдены не все требуемые версии пакетов КриптоПро.')
+            damaged = missing_package_files(installed)
+            if damaged:
+                report(2, 'Восстановление файлов КриптоПро')
+                subprocess.run(['/usr/bin/rpm', '-U', '--replacepkgs', *(packages[name] for name in damaged)],
+                               check=True, stdin=subprocess.DEVNULL)
+                if missing_package_files(installed):
+                    raise RuntimeError('После восстановления по-прежнему отсутствуют файлы КриптоПро.')
             report(3, 'Активация и проверка лицензии КриптоПро')
             if canonical(key) not in query():
                 activate(key)

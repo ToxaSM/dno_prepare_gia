@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.14'
+APP_VERSION = '1.3.15'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -161,8 +161,12 @@ def run_preparation(request):
         raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
     serial = request.get('cryptopro_serial')
     crypto_installer = request.get('cryptopro_installer_url')
+    crypto_archive = request.get('cryptopro_installer_path')
     if crypto_installer is not None:
         crypto_installer = cryptopro_license.installer_url(crypto_installer)
+    if crypto_archive is not None and (crypto_installer or not isinstance(crypto_archive, str)
+                                       or not Path(crypto_archive).is_absolute() or '\0' in crypto_archive):
+        raise ValueError('Укажите один источник архива КриптоПро.')
     if serial is not None:
         if not isinstance(serial, str):
             raise ValueError('Укажите серийный номер КриптоПро CSP.')
@@ -224,9 +228,10 @@ def run_preparation(request):
             elif step == 'refind':
                 setup_actions.configure_refind()
                 status = 0
-            elif step == 'cryptopro' and crypto_installer:
+            elif step == 'cryptopro' and (crypto_installer or crypto_archive):
                 status = cryptopro_license.install_bundle(
-                    lambda stage, task: report(index * 4 + stage, task, 4), url=crypto_installer, serial=serial)
+                    lambda stage, task: report(index * 4 + stage, task, 4),
+                    path=crypto_archive, url=crypto_installer, serial=serial)
             else:
                 if step == 'cryptopro' and serial:
                     with printers.locked(timeout=5):
@@ -238,9 +243,10 @@ def run_preparation(request):
                 status = subprocess.run(['/bin/bash', str(CORE), '--step', step, *user_args, *scope_args],
                                         stdin=subprocess.DEVNULL).returncode
                 if step == 'cryptopro' and not status:
-                    count = len(cryptopro_license.installed_packages())
+                    health = cryptopro_license.bundle_health()
+                    count = len(health['packages'])
                     total_crypto = len(cryptopro_license.RPM_PACKAGES)
-                    if count != total_crypto or not cryptopro_license.query():
+                    if count != total_crypto or health['damaged'] or not cryptopro_license.query():
                         print(f'КриптоПро: {count}/{total_crypto} пакетов в нужных версиях, '
                               'комплект или активация не подтверждены. Загрузите экзаменационный архив.', flush=True)
                         status = 2
@@ -426,6 +432,8 @@ def serve_backup_session():
             elif request == {'action': 'cryptopro-status'}:
                 result = cryptopro_license.status(include_serial=True)
                 result['packages'] = cryptopro_license.installed_packages()
+            elif request == {'action': 'cryptopro-verify'}:
+                result = cryptopro_license.bundle_health()
             elif request.get('action') in ('cryptopro-save', 'cryptopro-activate'):
                 with printers.locked():
                     serial = request.get('serial')
@@ -1698,6 +1706,53 @@ def gui(target_user, backup_session=None):
             if path:
                 self.install_crypto_archive(path)
 
+        def request_crypto_installer(self, state):
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Установщик КриптоПро')
+            dialog.transient(self.root)
+            panel = ttk.Frame(dialog, padding=12)
+            panel.pack(fill='both', expand=True)
+            installed = len(state['packages'])
+            total = len(cryptopro_license.RPM_PACKAGES)
+            damaged = len(state['damaged'])
+            detail = f'Установлено {installed} из {total} требуемых пакетов КриптоПро.'
+            if damaged:
+                detail += f' Требуется восстановить файлы в пакетах: {damaged}.'
+            ttk.Label(panel, text=detail, wraplength=410).pack(anchor='w', pady=(0, 7))
+            ttk.Label(panel, text='Укажите HTTPS-ссылку на установщик или путь к архиву.').pack(anchor='w')
+            location = tk.StringVar(dialog)
+            field = ttk.Entry(panel, textvariable=location, width=44)
+            field.pack(fill='x', pady=(4, 8))
+            controls = ttk.Frame(panel)
+            controls.pack(fill='x')
+            result = None
+
+            def browse():
+                path = filedialog.askopenfilename(parent=dialog, title='Архив КриптоПро',
+                                                  filetypes=(('Архивы установки', ('*.tar.gz', '*.tgz')), ('Все файлы', '*')))
+                if path:
+                    location.set(path)
+
+            def accept():
+                nonlocal result
+                try:
+                    result = cryptopro_license.installer_source(location.get())
+                except ValueError as error:
+                    messagebox.showerror('Установщик КриптоПро', str(error), parent=dialog)
+                else:
+                    dialog.destroy()
+
+            ttk.Button(controls, text='Выбрать архив…', command=browse).pack(side='left')
+            ttk.Button(controls, text='Отмена', command=dialog.destroy).pack(side='right')
+            ttk.Button(controls, text='Продолжить', style='Action.TButton', command=accept).pack(side='right', padx=5)
+            dialog.bind('<Return>', lambda _event: accept())
+            dialog.bind('<Escape>', lambda _event: dialog.destroy())
+            dialog.wait_visibility()
+            dialog.grab_set()
+            field.focus_set()
+            self.root.wait_window(dialog)
+            return result
+
         def install_crypto_archive(self, path):
             if self.busy or self.testing_environments or self.finalizing_network or self.pending_network:
                 messagebox.showinfo('КриптоПро', 'Дождитесь завершения текущей операции.', parent=self.root)
@@ -2927,7 +2982,6 @@ def gui(target_user, backup_session=None):
                 request['cryptopro_serial'] = serial
             if profile.crypto_installer_url and 'cryptopro' in selected:
                 request['cryptopro_installer_url'] = profile.crypto_installer_url
-            payload = json.dumps(request)
             self.preparation_answers = answers
             prepare_hardware = full or (automatic and (answers.get('printer') or answers.get('scanner')))
             self.backups_requested = False
@@ -2954,8 +3008,31 @@ def gui(target_user, backup_session=None):
                     else:
                         self.offer_restart(code)
 
-            self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload),
-                         done, True, determinate=True)
+            def launch():
+                payload = json.dumps(request)
+                self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload),
+                             done, True, determinate=True)
+
+            if full and 'cryptopro' in selected and not profile.crypto_installer_url:
+                def audit():
+                    if backup_session:
+                        return backup_session.request({'action': 'cryptopro-verify'})
+                    return cryptopro_license.bundle_health()
+
+                def checked(state):
+                    if (len(state['packages']) != len(cryptopro_license.RPM_PACKAGES) or state['damaged']):
+                        source = self.request_crypto_installer(state)
+                        if source is None:
+                            self.status.set('Полная подготовка отменена.')
+                            return
+                        request.update(source)
+                        if not profile.crypto_serial:
+                            request.pop('cryptopro_serial', None)
+                    launch()
+
+                self.execute('Проверка комплекта КриптоПро…', audit, checked)
+            else:
+                launch()
 
         def finish_full_preparation(self, code):
             answers = self.preparation_answers
