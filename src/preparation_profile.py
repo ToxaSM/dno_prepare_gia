@@ -18,6 +18,7 @@ LIMIT = 64 * 1024
 QUESTIONS = {
     'rename': 'Переименовать ПК и сменить machine-id',
     'exam_user': 'Создать или настроить Examen',
+    'autologin': 'Настроить автоматический вход',
     'confirm': 'Начать подготовку после выбора параметров',
     'printer': 'Настроить обнаруженный принтер',
     'scanner': 'Настроить обнаруженный сканер',
@@ -34,6 +35,7 @@ class Profile:
     crypto_serial: str = field(default=None, repr=False)
     mode: str = None
     crypto_installer_url: str = field(default=None, repr=False)
+    autologin_user: str = None
 
 
 class HTTPSRedirect(HTTPRedirectHandler):
@@ -89,7 +91,10 @@ def read(source):
     installer = value.get('cryptopro_installer_url')
     if installer is not None:
         installer = cryptopro_license.installer_url(installer)
-    return Profile(tuple(dict.fromkeys(actions)), answers, password, serial, mode, installer)
+    autologin = value.get('autologin_user')
+    if autologin is not None:
+        autologin = setup_actions.autologin_name(autologin)
+    return Profile(tuple(dict.fromkeys(actions)), answers, password, serial, mode, installer, autologin)
 
 
 def write(path, profile):
@@ -105,6 +110,8 @@ def write(path, profile):
         data['cryptopro_serial'] = profile.crypto_serial
     if profile.crypto_installer_url:
         data['cryptopro_installer_url'] = cryptopro_license.installer_url(profile.crypto_installer_url)
+    if profile.autologin_user is not None:
+        data['autologin_user'] = setup_actions.autologin_name(profile.autologin_user)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.gia-profile-', delete=False,

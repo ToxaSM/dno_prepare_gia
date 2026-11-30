@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.16'
+APP_VERSION = '1.3.17'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -64,6 +64,7 @@ PREPARATION_GROUPS = (
     ('Основные', (
         ('machine-id', 'Переименовать ПК и сменить machine-id'),
         ('exam-user', 'Создать и настроить учётную запись Examen'),
+        ('autologin', 'Настроить автоматический вход'),
         ('system-update', 'Обновить систему'),
         ('sync-time', 'Синхронизировать время'),
         ('power-saving', 'Отключить все режимы энергосбережения'),
@@ -155,6 +156,10 @@ def run_preparation(request):
         ordered = targeted_preparation_actions(*exam_scope.split('-', 1))
     if not set(selected).issubset(ordered):
         raise ValueError('Список действий не соответствует выбранному режиму подготовки.')
+    autologin = None
+    if 'autologin' in selected:
+        autologin = setup_actions.validate_autologin_user(request.get('autologin_user'),
+                                                        create_examen='exam-user' in selected)
     target = preparation_user(request.get('user'))
     exam_password = request.get('examen_password_hash')
     if exam_password is not None and not setup_actions.valid_exam_password_hash(exam_password):
@@ -214,6 +219,9 @@ def run_preparation(request):
             if step == 'exam-user':
                 setup_actions.prepare_exam_user(exam_password)
                 target = setup_actions.EXAM_USER
+                status = 0
+            elif step == 'autologin':
+                setup_actions.configure_autologin(autologin)
                 status = 0
             elif step in SOFTWARE_ACTIONS:
                 status = exam_software.run(SOFTWARE_ACTIONS[step], apply=True)
@@ -778,6 +786,8 @@ def gui(target_user, backup_session=None):
             self.profile_answers = {}
             self.profile_crypto_serial = None
             self.profile_crypto_installer_url = None
+            self.profile_autologin_user = None
+            self.manual_autologin_user = None
             self.system_crypto_serial = None
             self.preparation_answers = {}
             self.confirming_drop = False
@@ -1441,7 +1451,8 @@ def gui(target_user, backup_session=None):
                 for key, title in actions:
                     self.vars[key] = tk.BooleanVar()
                     button = ttk.Checkbutton(group, text=title, variable=self.vars[key],
-                                             command=self.manual_selection_changed)
+                                             command=self.manual_autologin_changed if key == 'autologin'
+                                             else self.manual_selection_changed)
                     self.option_buttons[key] = button
                     if key not in CONDITIONAL_ACTIONS:
                         button.pack(anchor='w', pady=2)
@@ -1461,14 +1472,25 @@ def gui(target_user, backup_session=None):
         def current_profile(self):
             return preparation_profile.Profile(tuple(self.manual_selection()), self.profile_answers.copy(),
                                                self.exam_password, self.profile_crypto_serial,
-                                               crypto_installer_url=self.profile_crypto_installer_url)
+                                               crypto_installer_url=self.profile_crypto_installer_url,
+                                               autologin_user=self.profile_autologin_user)
 
         def apply_profile(self, profile):
             self.profile_answers = profile.answers
             self.exam_password = profile.password_hash
             self.profile_crypto_serial = profile.crypto_serial
             self.profile_crypto_installer_url = profile.crypto_installer_url
+            self.profile_autologin_user = profile.autologin_user
+            self.manual_autologin_user = None
             self.set_manual_selection(profile.actions)
+
+        def manual_autologin_changed(self):
+            self.manual_autologin_user = None
+            if self.vars['autologin'].get():
+                self.manual_autologin_user = self.choose_autologin_user(self.vars['exam-user'].get())
+                if self.manual_autologin_user is None:
+                    self.vars['autologin'].set(False)
+            self.manual_selection_changed()
 
         def manual_selection_changed(self):
             try:
@@ -1497,6 +1519,7 @@ def gui(target_user, backup_session=None):
             profile = self.current_profile()
             profile.mode = 'manual'
             profile.answers = {}
+            profile.autologin_user = None
             selections = set(profile.actions)
             questions = (('machine-id', 'rename'), ('exam-user', 'exam_user'), ('network-disable', 'network'))
             for step, answer in questions:
@@ -1507,6 +1530,12 @@ def gui(target_user, backup_session=None):
                 if decision is None:
                     return
                 profile.answers[answer] = decision
+            if 'autologin' in selections:
+                create_examen = profile.answers.get('exam_user', False)
+                users = setup_actions.autologin_users(create_examen=create_examen)
+                name = self.manual_autologin_user
+                profile.autologin_user = name if name in users else self.choose_autologin_user(create_examen)
+                profile.answers['autologin'] = profile.autologin_user is not None
             if profile.answers.get('exam_user') and not profile.password_hash and not setup_actions.exam_user_exists():
                 profile.password_hash = self.request_exam_password()
                 if profile.password_hash is None:
@@ -1540,15 +1569,22 @@ def gui(target_user, backup_session=None):
             if path:
                 try:
                     profile = preparation_profile.read(Path(path))
+                    manual_login = None
                     if profile.password_hash is None:
                         profile.password_hash = self.exam_password
                     if profile.mode == 'manual':
+                        if profile.answers.get('autologin') is False:
+                            profile.actions = tuple(step for step in profile.actions if step != 'autologin')
+                        else:
+                            manual_login = profile.autologin_user
                         profile.answers = self.profile_answers
+                        profile.autologin_user = self.profile_autologin_user
                     preparation_profile.write(self.manual_profile_path, profile)
                 except (OSError, ValueError) as error:
                     messagebox.showerror('Не удалось загрузить профиль', str(error), parent=self.root)
                 else:
                     self.apply_profile(profile)
+                    self.manual_autologin_user = manual_login
                     self.status.set('Профиль ручной настройки загружен.')
                     self.update_buttons()
 
@@ -1570,6 +1606,23 @@ def gui(target_user, backup_session=None):
                 ttk.Combobox(panel, textvariable=value, values=tuple(choices.values()), width=10,
                              state='readonly').grid(row=row, column=1, sticky='ew')
             row = len(answers)
+            user = tk.StringVar(dialog, self.profile_autologin_user or setup_actions.EXAM_USER)
+            login_label = ttk.Label(panel, text='Пользователь для автовхода')
+            login_field = ttk.Entry(panel, textvariable=user, width=22)
+            login_label.grid(row=row, column=0, sticky='w', pady=4)
+            login_field.grid(row=row, column=1, sticky='ew')
+
+            def show_login_field(*_):
+                if answers['autologin'].get() == 'Да':
+                    login_label.grid()
+                    login_field.grid()
+                else:
+                    login_label.grid_remove()
+                    login_field.grid_remove()
+
+            answers['autologin'].trace_add('write', show_login_field)
+            show_login_field()
+            row += 1
             password = tk.StringVar(dialog)
             repeat = tk.StringVar(dialog)
             serial = tk.StringVar(dialog, self.profile_crypto_serial or self.system_crypto_serial or '')
@@ -1594,6 +1647,8 @@ def gui(target_user, backup_session=None):
                     profile.mode = 'full'
                     profile.answers = {key: value.get() == 'Да' for key, value in answers.items()
                                        if value.get() != 'Спросить'}
+                    profile.autologin_user = (setup_actions.autologin_name(user.get().strip())
+                                              if profile.answers.get('autologin') else None)
                     if password.get() or repeat.get():
                         if password.get() != repeat.get():
                             raise ValueError('Пароли Examen не совпадают.')
@@ -2831,6 +2886,45 @@ def gui(target_user, backup_session=None):
             self.append('Запрошена остановка подготовки после текущей задачи.')
             self.update_buttons()
 
+        def choose_autologin_user(self, create_examen=False):
+            try:
+                users = setup_actions.autologin_users(create_examen=create_examen)
+            except OSError as error:
+                messagebox.showerror('Автоматический вход', f'Не удалось загрузить список пользователей. {error}',
+                                     parent=self.root)
+                return None
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Автоматический вход')
+            dialog.transient(self.root)
+            panel = ttk.Frame(dialog, padding=12)
+            panel.pack(fill='both', expand=True)
+            ttk.Label(panel, text='В какой профиль входить автоматически после запуска ПК?').pack(anchor='w')
+            name = tk.StringVar(dialog, users[0] if users else '')
+            selector = ttk.Combobox(panel, values=users, textvariable=name, state='readonly')
+            selector.pack(fill='x', pady=(6, 8))
+            if not users:
+                ttk.Label(panel, text='Для автовхода нужна обычная локальная учётная запись.').pack(anchor='w')
+            buttons = ttk.Frame(panel)
+            buttons.pack(fill='x')
+            selection = None
+
+            def confirm():
+                nonlocal selection
+                if name.get() in users:
+                    selection = name.get()
+                    dialog.destroy()
+
+            ttk.Button(buttons, text='Пропустить', command=dialog.destroy).pack(side='right')
+            ttk.Button(buttons, text='Настроить автовход', style='Action.TButton', command=confirm,
+                       state='normal' if users else 'disabled').pack(side='right', padx=(0, 6))
+            dialog.bind('<Return>', lambda _event: confirm())
+            dialog.bind('<Escape>', lambda _event: dialog.destroy())
+            dialog.wait_visibility()
+            dialog.grab_set()
+            selector.focus_set()
+            self.root.wait_window(dialog)
+            return selection
+
         def request_exam_password(self):
             if self.exam_password:
                 reuse = messagebox.askyesnocancel('Пароль Examen',
@@ -2895,7 +2989,8 @@ def gui(target_user, backup_session=None):
                 answers.setdefault('scanner', False)
             if automatic:
                 for key in preparation_profile.QUESTIONS:
-                    answers.setdefault(key, full or key not in ('printer', 'scanner', 'reboot'))
+                    if key != 'autologin':
+                        answers.setdefault(key, full or key not in ('printer', 'scanner', 'reboot'))
             if full:
                 rename = answers.get('rename')
                 if rename is None:
@@ -2908,7 +3003,7 @@ def gui(target_user, backup_session=None):
                 use_exam_user = answers.get('exam_user')
                 if use_exam_user is None:
                     use_exam_user = messagebox.askyesnocancel(
-                        'Учётная запись для подготовки', 'Подготовить локальную учётную запись Examen с группой wheel и автовходом?\n\n'
+                        'Учётная запись для подготовки', 'Подготовить локальную учётную запись Examen с группой wheel?\n\n'
                         'Да — настроить Examen и применить к ней пользовательские настройки.\n'
                         'Нет — применить настройки к активному пользователю.', parent=self.root)
                 if use_exam_user is None:
@@ -2930,9 +3025,26 @@ def gui(target_user, backup_session=None):
             else:
                 selected = [name for name in profile.actions if name in PREPARATION_ACTIONS
                             and (name not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[name]))]
-            for answer, step in (('rename', 'machine-id'), ('exam_user', 'exam-user'), ('network', 'network-disable')):
+            for answer, step in (('rename', 'machine-id'), ('exam_user', 'exam-user'), ('network', 'network-disable'),
+                                 ('autologin', 'autologin')):
                 if answers.get(answer) is False and step in selected:
                     selected.remove(step)
+            autologin_user = None
+            if 'autologin' in selected:
+                create_examen = 'exam-user' in selected
+                name = profile.autologin_user if full or overrides else self.manual_autologin_user
+                try:
+                    if (full or overrides) and answers.get('autologin') is True:
+                        autologin_user = setup_actions.validate_autologin_user(name or setup_actions.EXAM_USER, create_examen)
+                    elif name and name in setup_actions.autologin_users(create_examen):
+                        autologin_user = name
+                    else:
+                        autologin_user = self.choose_autologin_user(create_examen)
+                except (OSError, ValueError) as error:
+                    messagebox.showerror('Автоматический вход', str(error), parent=self.root)
+                    return
+                if autologin_user is None:
+                    selected.remove('autologin')
             if automatic and not selected:
                 messagebox.showinfo('Автоматическая подготовка', 'В профиле нет доступных действий.', parent=self.root)
                 return
@@ -2954,8 +3066,8 @@ def gui(target_user, backup_session=None):
                 prompt += f'\n\nПользовательские настройки будут применены к учётной записи {configuration_user}.'
             elif 'power-saving' in selected and os.geteuid() == 0:
                 prompt += '\n\nДля настройки KDE при запуске от root укажите обычного пользователя через --user.'
-            if 'exam-user' in selected:
-                prompt += '\n\nДля Examen будет включён автоматический вход в KDE Plasma.'
+            if autologin_user:
+                prompt += f'\n\nАвтоматический вход в KDE Plasma будет настроен для {autologin_user}.'
             if 'disable-mos-appstore' in selected:
                 prompt += '\n\nКоманда setup-gia-9 удалит пакет магазина приложений МОС.'
             equipment = [name for key, name in (('printer', 'принтер'), ('scanner', 'сканер'))
@@ -2968,6 +3080,8 @@ def gui(target_user, backup_session=None):
             if not selected or confirm is False or (confirm is None and not messagebox.askokcancel(title, prompt, parent=self.root)):
                 return
             request = {'steps': selected, 'user': configuration_user, 'allow_stop': True, 'defer_network': defer_network}
+            if autologin_user:
+                request['autologin_user'] = autologin_user
             if exam:
                 request['exam_scope'] = '-'.join(exam)
             if new_exam_user:

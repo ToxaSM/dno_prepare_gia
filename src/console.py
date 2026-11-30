@@ -142,9 +142,33 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         selected = [name for name in action_names if name not in conditional or host.get(conditional[name])]
     else:
         selected = list(profile.actions)
-    for answer, step in (('rename', 'machine-id'), ('exam_user', 'exam-user'), ('network', 'network-disable')):
+    for answer, step in (('rename', 'machine-id'), ('exam_user', 'exam-user'), ('network', 'network-disable'),
+                         ('autologin', 'autologin')):
         if step in selected and not answers.get(answer, True):
             selected.remove(step)
+    autologin_user = None
+    if 'autologin' in selected:
+        create_examen = 'exam-user' in selected
+        autologin_user = profile.autologin_user
+        if not autologin_user and (full or answers.get('autologin') is True):
+            if answers.get('autologin') is True or setup_actions.EXAM_USER in setup_actions.autologin_users(create_examen):
+                autologin_user = setup_actions.EXAM_USER
+        elif not autologin_user:
+            if not sys.stdin.isatty():
+                raise ValueError('Для автовхода укажите autologin_user в JSON-профиле.')
+            users = setup_actions.autologin_users(create_examen)
+            print('Пользователи для автовхода: ' + (', '.join(users) or 'нет доступных учётных записей'))
+            try:
+                autologin_user = input('Имя пользователя для автовхода (Enter — пропустить): ').strip()
+            except EOFError:
+                autologin_user = None
+        if autologin_user:
+            setup_actions.validate_autologin_user(autologin_user, create_examen)
+        else:
+            selected.remove('autologin')
+            if not selected:
+                print('Настройка автовхода пропущена.')
+                return 0
     if not selected:
         raise ValueError('В профиле нет действий для ручной подготовки.')
     user = setup_actions.EXAM_USER if 'exam-user' in selected else choose_user(args.user)
@@ -157,6 +181,8 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         history_path(user)
     defer_network = 'network-disable' in selected
     request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True}
+    if autologin_user:
+        request['autologin_user'] = autologin_user
     if scope:
         request['exam_scope'] = scope_id
     if profile.password_hash and 'exam-user' in selected:

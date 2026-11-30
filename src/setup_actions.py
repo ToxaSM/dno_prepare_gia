@@ -32,6 +32,8 @@ MANAGER = 'NetworkManager.service'
 EXAM_USER = 'Examen'
 SHA512_CRYPT = re.compile(r'\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}')
 LOCAL_PASSWD = Path('/etc/passwd')
+LOGIN_DEFS = Path('/etc/login.defs')
+LOGIN_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
 SDDM_CONFIG = Path('/etc/sddm.conf')
 PLASMA_SESSIONS = tuple(Path(path) for path in ('/usr/share/xsessions/01plasma.desktop',
                                                '/usr/share/xsessions/plasma.desktop',
@@ -86,8 +88,34 @@ def active_graphical_user():
     return None
 
 
-def sddm_autologin_config(contents, session):
-    settings = f'User={EXAM_USER}\nSession={session}\nRelogin=false\n'
+def autologin_name(value):
+    if not isinstance(value, str) or not LOGIN_NAME.fullmatch(value) or value == 'root':
+        raise ValueError('Укажите имя обычного пользователя для автовхода.')
+    return value
+
+
+def autologin_users(create_examen=False):
+    limits = dict(re.findall(r'^\s*(UID_MIN|UID_MAX)\s+(\d+)\b',
+                             LOGIN_DEFS.read_text() if LOGIN_DEFS.is_file() else '', re.M))
+    minimum, maximum = int(limits.get('UID_MIN', 1000)), int(limits.get('UID_MAX', 60000))
+    records = [line.split(':') for line in LOCAL_PASSWD.read_text().splitlines()]
+    users = {row[0] for row in records if len(row) == 7 and row[2].isdigit()
+             and max(1, minimum) <= int(row[2]) <= maximum and row[0] != 'root'
+             and LOGIN_NAME.fullmatch(row[0]) and Path(row[6]).name not in ('false', 'nologin')}
+    if create_examen and not any(row[0] == EXAM_USER for row in records):
+        users.add(EXAM_USER)
+    return sorted(users, key=lambda name: (name != EXAM_USER, name.casefold()))
+
+
+def validate_autologin_user(value, create_examen=False):
+    name = autologin_name(value)
+    if name not in autologin_users(create_examen=create_examen):
+        raise ValueError(f'Учётная запись {name} недоступна для автовхода. Выберите локального пользователя.')
+    return name
+
+
+def sddm_autologin_config(contents, session, user=EXAM_USER):
+    settings = f'User={autologin_name(user)}\nSession={session}\nRelogin=false\n'
     output = []
     in_autologin = False
     added = False
@@ -133,14 +161,6 @@ def exam_user_exists():
 
 def prepare_exam_user(configured_hash=None):
     with printers.locked(timeout=5):
-        manager = printers.checked('systemctl', 'show', 'display-manager', '-p', 'Id', '--value').strip()
-        session = next((path for path in PLASMA_SESSIONS if path.is_file()), None)
-        if manager != 'sddm.service' or session is None:
-            raise RuntimeError('Для автовхода Examen нужны дисплейный менеджер SDDM и сеанс KDE Plasma.')
-        config = SDDM_CONFIG.resolve()
-        info = config.stat() if config.exists() else None
-        contents = config.read_text(encoding='utf-8') if info else ''
-
         try:
             account = pwd.getpwnam(EXAM_USER)
         except KeyError:
@@ -168,11 +188,24 @@ def prepare_exam_user(configured_hash=None):
         if new_account:
             subprocess.run(['/usr/sbin/chpasswd', '--encrypted'], input=f'{EXAM_USER}:{password_hash}\n',
                            encoding='ascii', check=True, timeout=10)
-        new_config = sddm_autologin_config(contents, session.name)
+        print('Учётная запись Examen подготовлена и добавлена в группу wheel.', flush=True)
+
+
+def configure_autologin(user):
+    with printers.locked(timeout=5):
+        user = validate_autologin_user(user)
+        manager = printers.checked('systemctl', 'show', 'display-manager', '-p', 'Id', '--value').strip()
+        session = next((path for path in PLASMA_SESSIONS if path.is_file()), None)
+        if manager != 'sddm.service' or session is None:
+            raise RuntimeError('Для автовхода нужны дисплейный менеджер SDDM и сеанс KDE Plasma.')
+        config = SDDM_CONFIG.resolve()
+        info = config.stat() if config.exists() else None
+        contents = config.read_text(encoding='utf-8') if info else ''
+        new_config = sddm_autologin_config(contents, session.name, user)
         if new_config != contents:
             write_file(config, new_config.encode('utf-8'), stat.S_IMODE(info.st_mode) if info else 0o644,
                        (info.st_uid, info.st_gid) if info else (0, 0))
-        print('Учётная запись Examen подготовлена. Группа wheel и автоматический вход в KDE Plasma настроены.', flush=True)
+        print(f'Автоматический вход в KDE Plasma настроен для {user}.', flush=True)
 
 
 def time_synchronized(timeout=5):
