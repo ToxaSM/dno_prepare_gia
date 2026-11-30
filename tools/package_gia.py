@@ -55,20 +55,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--wheel', type=Path, help='проверяемый локальный wheel TkinterDnD2')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist')
+    parser.add_argument('--rpm-only', action='store_true', help='подготовить только файлы для сборки RPM')
     args = parser.parse_args()
     files = content(args.wheel)
     runtime = args.output / 'runtime'
     runtime.mkdir(parents=True, exist_ok=True)
+    modes = {name: 0o755 if name.endswith('.sh') or name in ('gia-admin', 'dno-gia') else 0o644 for name in files}
+    for name, data in files.items():
+        target = runtime / name
+        target.write_bytes(data)
+        target.chmod(modes[name])
+    if args.rpm_only:
+        print(runtime)
+        return
     archive = args.output / 'GIA-MOS12-GUI.zip'
     with ZipFile(archive, 'w') as bundle:
         for name, data in sorted(files.items()):
-            mode = 0o755 if name.endswith('.sh') or name in ('gia-admin', 'dno-gia') else 0o644
-            target = runtime / name
-            target.write_bytes(data)
-            target.chmod(mode)
             entry = ZipInfo(f'GIA-MOS12-GUI/{name}')
             entry.create_system = 3
-            entry.external_attr = (0o100000 | mode) << 16
+            entry.external_attr = (0o100000 | modes[name]) << 16
             bundle.writestr(entry, data, ZIP_DEFLATED, compresslevel=9)
     with ZipFile(archive) as bundle:
         if bundle.testzip() is not None or any(

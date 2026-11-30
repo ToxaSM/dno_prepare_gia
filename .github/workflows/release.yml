@@ -30,7 +30,7 @@ jobs:
           git init -q
           git fetch --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Собрать и опубликовать RPM и ZIP
+      - name: Собрать и опубликовать RPM
         shell: bash
         run: |
           version=$(sed -nE "s/^APP_VERSION = '([0-9]+\.[0-9]+\.[0-9]+)'$/\1/p" src/gia_gui.py)
@@ -43,13 +43,26 @@ jobs:
           sudo apt-get install -y rpm
           bash -n packaging/install_mos12.sh
           bash -n src/DNO_Prepare_GIA_2026_9.sh
-          python3 tools/package_gia.py
+          python3 tools/package_gia.py --rpm-only
           install -Dm644 packaging/dno-gia.rpmlintrc dist/rpmbuild/SOURCES/dno-gia.rpmlintrc
           rpmbuild -bb packaging/dno-gia.spec --define "app_version $version" \
             --define "runtime $PWD/dist/runtime" --define "_topdir $PWD/dist/rpmbuild"
           package="dist/dno-gia-$version-1.x86_64.rpm"
           cp dist/rpmbuild/RPMS/x86_64/dno-gia-*.rpm "$package"
           test "$(rpm -qp --qf '%{NAME} %{VERSION} %{ARCH}' "$package")" = "dno-gia $version x86_64"
-          gh release create "$tag" dist/GIA-MOS12-GUI.zip "$package" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$tag" "$package" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Подготовка ПК к ГИА 2027 · $version" \
             --notes-file RELEASE_NOTES.md
+      - name: Удалить старые установочные ZIP из релизов
+        shell: bash
+        run: |
+          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | .assets[] | select(.name == "GIA-MOS12-GUI.zip") | .id')
+          count=0
+          while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            count=$((count + 1))
+          done <<< "$assets"
+          printf 'Удалено установочных ZIP: %s\n' "$count"

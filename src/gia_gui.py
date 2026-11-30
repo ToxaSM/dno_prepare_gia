@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.15'
+APP_VERSION = '1.3.16'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -1706,19 +1706,20 @@ def gui(target_user, backup_session=None):
             if path:
                 self.install_crypto_archive(path)
 
-        def request_crypto_installer(self, state):
+        def request_crypto_installer(self, state=None):
             dialog = tk.Toplevel(self.root)
             dialog.title('Установщик КриптоПро')
             dialog.transient(self.root)
             panel = ttk.Frame(dialog, padding=12)
             panel.pack(fill='both', expand=True)
-            installed = len(state['packages'])
-            total = len(cryptopro_license.RPM_PACKAGES)
-            damaged = len(state['damaged'])
-            detail = f'Установлено {installed} из {total} требуемых пакетов КриптоПро.'
-            if damaged:
-                detail += f' Требуется восстановить файлы в пакетах: {damaged}.'
-            ttk.Label(panel, text=detail, wraplength=410).pack(anchor='w', pady=(0, 7))
+            if state is not None:
+                installed = len(state['packages'])
+                total = len(cryptopro_license.RPM_PACKAGES)
+                damaged = len(state['damaged'])
+                detail = f'Установлено {installed} из {total} требуемых пакетов КриптоПро.'
+                if damaged:
+                    detail += f' Требуется восстановить файлы в пакетах: {damaged}.'
+                ttk.Label(panel, text=detail, wraplength=410).pack(anchor='w', pady=(0, 7))
             ttk.Label(panel, text='Укажите HTTPS-ссылку на установщик или путь к архиву.').pack(anchor='w')
             location = tk.StringVar(dialog)
             field = ttk.Entry(panel, textvariable=location, width=44)
@@ -3013,7 +3014,21 @@ def gui(target_user, backup_session=None):
                 self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload),
                              done, True, determinate=True)
 
-            if full and 'cryptopro' in selected and not profile.crypto_installer_url:
+            def launch_with_crypto_source(state=None):
+                source = self.request_crypto_installer(state)
+                if source is None:
+                    self.status.set('Полная подготовка отменена.' if full else 'Ручная настройка отменена.')
+                    return
+                request.update(source)
+                if not profile.crypto_serial:
+                    request.pop('cryptopro_serial', None)
+                launch()
+
+            if 'cryptopro' not in selected or profile.crypto_installer_url:
+                launch()
+            elif not full:
+                launch_with_crypto_source()
+            else:
                 def audit():
                     if backup_session:
                         return backup_session.request({'action': 'cryptopro-verify'})
@@ -3021,18 +3036,11 @@ def gui(target_user, backup_session=None):
 
                 def checked(state):
                     if (len(state['packages']) != len(cryptopro_license.RPM_PACKAGES) or state['damaged']):
-                        source = self.request_crypto_installer(state)
-                        if source is None:
-                            self.status.set('Полная подготовка отменена.')
-                            return
-                        request.update(source)
-                        if not profile.crypto_serial:
-                            request.pop('cryptopro_serial', None)
-                    launch()
+                        launch_with_crypto_source(state)
+                    else:
+                        launch()
 
                 self.execute('Проверка комплекта КриптоПро…', audit, checked)
-            else:
-                launch()
 
         def finish_full_preparation(self, code):
             answers = self.preparation_answers

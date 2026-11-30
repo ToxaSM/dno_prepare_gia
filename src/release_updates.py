@@ -3,23 +3,19 @@
 from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
-import shutil
-import stat
 import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from zipfile import BadZipFile, ZipFile
 
 
 REPOSITORY = 'ToxaSM/dno_prepare_gia'
 REPOSITORY_URL = f'https://github.com/{REPOSITORY}'
-ARCHIVE = 'GIA-MOS12-GUI.zip'
-MAX_ARCHIVE = 32 * 1024 * 1024
+MAX_PACKAGE = 32 * 1024 * 1024
 RELEASES_API = f'https://api.github.com/repos/{REPOSITORY}/releases'
 RELEASE_API = f'{RELEASES_API}/latest'
 RELEASE_HOSTS = {'api.github.com', 'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
@@ -31,7 +27,7 @@ class Release:
     archive_url: str
     digest: str
     size: int
-    filename: str = ARCHIVE
+    filename: str
 
 
 def version_key(value):
@@ -51,12 +47,6 @@ class ReleaseRedirect(HTTPRedirectHandler):
 def open_url(url, accept):
     request = Request(url, headers={'User-Agent': 'DNO-GIA-MOS12', 'Accept': accept})
     return build_opener(ReleaseRedirect()).open(request, timeout=8)
-
-
-def rpm_installation():
-    rpm = shutil.which('rpm')
-    return bool(rpm and subprocess.run([rpm, '-q', 'dno-gia'], stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, check=False).returncode == 0)
 
 
 def installed_version(gui):
@@ -85,17 +75,16 @@ def read_release(url):
 
 
 def release_asset(version, release):
-    rpm_name = f'dno-gia-{version}-1.x86_64.rpm'
-    filename = rpm_name if rpm_installation() else ARCHIVE
+    filename = f'dno-gia-{version}-1.x86_64.rpm'
     url = f'{REPOSITORY_URL}/releases/download/v{version}/{filename}'
     for asset in release.get('assets', []):
         digest = asset.get('digest') or ''
         size = asset.get('size')
         if (asset.get('name') == filename and asset.get('state') == 'uploaded'
                 and asset.get('browser_download_url') == url and re.fullmatch(r'sha256:[0-9a-f]{64}', digest)
-                and type(size) is int and 0 < size <= MAX_ARCHIVE):
+                and type(size) is int and 0 < size <= MAX_PACKAGE):
             return Release(version, url, digest[7:], size, filename)
-    raise RuntimeError('У новой версии отсутствует установочный архив с контрольной суммой GitHub.')
+    raise RuntimeError('У новой версии отсутствует RPM с контрольной суммой GitHub.')
 
 
 def latest(current):
@@ -118,22 +107,6 @@ def download(release, destination):
         raise RuntimeError('Размер или контрольная сумма загруженного обновления не совпали.')
 
 
-def unpack(archive, destination):
-    prefix = 'GIA-MOS12-GUI'
-    with ZipFile(archive) as bundle:
-        entries = bundle.infolist()
-        if len(entries) > 100 or sum(entry.file_size for entry in entries) > MAX_ARCHIVE:
-            raise RuntimeError('Превышен допустимый размер распакованного обновления.')
-        for entry in entries:
-            parts = PurePosixPath(entry.filename).parts
-            mode = stat.S_IFMT(entry.external_attr >> 16)
-            if (len(parts) != 2 or parts[0] != prefix or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', parts[1])
-                    or entry.filename != f'{prefix}/{parts[1]}' or mode not in (0, stat.S_IFREG)):
-                raise RuntimeError('В архиве обновления обнаружен недопустимый путь или тип файла.')
-            with bundle.open(entry) as source, (destination / parts[1]).open('xb') as target:
-                shutil.copyfileobj(source, target)
-
-
 def install(current, expected):
     if version_key(current) >= version_key(expected):
         print(f'Версия {current} уже установлена. Откройте программу заново.', flush=True)
@@ -143,24 +116,15 @@ def install(current, expected):
         raise RuntimeError('GitHub вернул другой релиз. Повторите проверку обновлений.')
     release = release_asset(version, metadata)
     with tempfile.TemporaryDirectory(prefix='dno-gia-update-', dir='/var/tmp') as directory:
-        work = Path(directory)
-        archive = work / release.filename
-        source = work / 'source'
-        source.mkdir()
+        package_path = Path(directory) / release.filename
+        print(f'Загрузка версии {release.version}…', flush=True)
         try:
-            print(f'Загрузка версии {release.version}…', flush=True)
-            download(release, archive)
-            if release.filename.endswith('.rpm'):
-                package = subprocess.check_output(
-                    ['/usr/bin/rpm', '-qp', '--qf', '%{NAME} %{VERSION} %{ARCH}', str(archive)], text=True).strip()
-                if package != f'dno-gia {release.version} x86_64':
-                    raise RuntimeError('Имя, архитектура или версия RPM не совпадают с релизом.')
-                print('RPM проверен. Установка программы…', flush=True)
-                return subprocess.run(['/usr/bin/dnf', '-y', 'install', str(archive)], cwd='/', check=False).returncode
-            unpack(archive, source)
-        except (URLError, TimeoutError, BadZipFile) as error:
-            raise RuntimeError('Не удалось скачать или распаковать обновление.') from error
-        if installed_version(source / 'gia_gui.py') != release.version:
-            raise RuntimeError('Версия в архиве не совпадает с версией релиза.')
-        print('Архив проверен. Установка программы…', flush=True)
-        return subprocess.run(['/bin/bash', str(source / 'install_mos12.sh'), '--update'], cwd='/', check=False).returncode
+            download(release, package_path)
+        except (URLError, TimeoutError) as error:
+            raise RuntimeError('Не удалось скачать обновление.') from error
+        package = subprocess.check_output(
+            ['/usr/bin/rpm', '-qp', '--qf', '%{NAME} %{VERSION} %{ARCH}', str(package_path)], text=True).strip()
+        if package != f'dno-gia {release.version} x86_64':
+            raise RuntimeError('Имя, архитектура или версия RPM не совпадают с релизом.')
+        print('RPM проверен. Установка программы…', flush=True)
+        return subprocess.run(['/usr/bin/dnf', '-y', 'install', str(package_path)], cwd='/', check=False).returncode

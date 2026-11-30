@@ -165,17 +165,20 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         request['cryptopro_serial'] = profile.crypto_serial
     if profile.crypto_installer_url and 'cryptopro' in selected:
         request['cryptopro_installer_url'] = profile.crypto_installer_url
-    elif full and 'cryptopro' in selected:
-        installed = cryptopro_license.bundle_health()
-        if len(installed['packages']) != len(cryptopro_license.RPM_PACKAGES) or installed['damaged']:
+    elif 'cryptopro' in selected:
+        needs_installer = True
+        if full:
+            installed = cryptopro_license.bundle_health()
+            needs_installer = len(installed['packages']) != len(cryptopro_license.RPM_PACKAGES) or bool(installed['damaged'])
+        if needs_installer:
             if not sys.stdin.isatty():
-                raise ValueError('Комплект КриптоПро неполный. Укажите cryptopro_installer_url в JSON-профиле.')
+                raise ValueError('Для установки КриптоПро укажите cryptopro_installer_url в JSON-профиле.')
             try:
-                location = input('Комплект КриптоПро неполный. Введите HTTPS-ссылку или путь к архиву: ')
+                location = input('Установщик КриптоПро. Введите HTTPS-ссылку или путь к архиву: ')
             except EOFError:
                 location = ''
             if not location.strip():
-                print('Полная подготовка отменена.')
+                print('Полная подготовка отменена.' if full else 'Ручная настройка отменена.')
                 return 0
             request.update(cryptopro_license.installer_source(location))
     code = run_preparation(request)
