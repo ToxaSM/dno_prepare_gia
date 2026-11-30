@@ -1,6 +1,7 @@
 """Local handling of CryptoPro CSP serial numbers."""
 
 import gzip
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 import zlib
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 TOOL = Path('/opt/cprocsp/sbin/amd64/cpconfig')
@@ -19,6 +22,31 @@ SERIAL = re.compile(r'(?<![A-Za-z0-9])(?:[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}|[A-Z0-9]
 LIMIT = 64 * 1024
 ARCHIVE_LIMIT = 32 * 1024 * 1024
 ARCHIVE_MARKER = re.compile(rb'^end_of_script\r?\n', re.M)
+
+RPM_PACKAGES = (
+    ('cprocsp-cptools-gtk-64', '5.0.13003-7.x86_64', '9cd91e465dd050221468fd9127cc2ed42c5687e9b9c5728ac98a793b47648408'),
+    ('cprocsp-curl-64', '5.0.13003-7.x86_64', '21aa2bc9c1b060d52f16ac7f4ea758624f8c723cab70610c736e1195e5750d7c'),
+    ('cprocsp-rdr-cryptoki-64', '5.0.13003-7.x86_64', '07c865c2d46a6cc43e5804b4d8da12f5ebdde61340576ebea78d5da954e42ab6'),
+    ('cprocsp-rdr-gui-gtk-64', '5.0.13003-7.x86_64', '8883c03c70a739e3328a579eaf4ca385a439bff3a49a0f8f3783b533c80ff97f'),
+    ('cprocsp-rdr-jacarta-64', '5.0.13003-7.x86_64', '092d075ef04ef8fa6ba065e6dfe6190308c0f8cb2c19b33553e818dba262a8bc'),
+    ('cprocsp-rdr-pcsc-64', '5.0.13003-7.x86_64', 'edaa42e1085e7bfcad1650cb278e99842d8c86db357e30263474abdba3f4fb1c'),
+    ('cprocsp-rdr-rutoken-64', '5.0.13003-7.x86_64', '9828961717403b2b7ecf8ce8bbac2927be086d216c6d3073a11e4231c12715c7'),
+    ('librtpkcs11ecp', '2.18.1.0-1.x86_64', '1eb81021ba45f981dcbf4b1918e61c59dc0269ccc4b77ce1dc9d0faa798fc526'),
+    ('lsb-cprocsp-base', '5.0.13003-7.noarch', 'b54212230aa8419a16c6209628a509b813166a2145bc19e5e9ce2583d9d5c8d1'),
+    ('lsb-cprocsp-ca-certs', '5.0.13003-7.noarch', '2e1ae21bc3b96b12fd4bf1d90aefe131dad1e0e90ca94e73280a9724cbca5d4c'),
+    ('lsb-cprocsp-capilite-64', '5.0.13003-7.x86_64', '4665e8021abee4b8d36f3977df060cd36f66f9b78152cfc3d5b2aea5691ac868'),
+    ('lsb-cprocsp-kc1-64', '5.0.13003-7.x86_64', 'd12700028d71505ae17bea67648fce531b8bf9520f39c6d0c6a7f774bdd995b4'),
+    ('lsb-cprocsp-pkcs11-64', '5.0.13003-7.x86_64', '77db62761193baf52e3c596878903f335bcb7c383aa5b4133e4b9f1aac93440e'),
+    ('lsb-cprocsp-rdr-64', '5.0.13003-7.x86_64', 'b45bbca728d7ef3269f2cd18ad8af1e85ed55f2b2ca8a6ebc7d3eb1b797e8339'),
+    ('lsb-cprocsp-rdr-accord-64', '5.0.13003-7.x86_64', '0ba77dc702183f94c89742134eadd03788a7b91ec3f31ea2afcdfa0fda29a1f6'),
+    ('lsb-cprocsp-rdr-accord-ccid-64', '5.0.13003-7.x86_64', '1a404b614f817df9a61701ff1f22fd085f8cb1fee07b03d0bc4eb12ab80a5ea5'),
+    ('lsb-cprocsp-rdr-ancud-64', '5.0.13003-7.x86_64', '49d0bbfb15acead5c9b3614772ed7bceee1a1c5ecf6ae6fc4130b3f47c9acd72'),
+    ('lsb-cprocsp-rdr-crypton-64', '5.0.13003-7.x86_64', '3106bcbbc9e31437393b328453c74eb680daa7809909af99108b3bcda00d4ce0'),
+    ('lsb-cprocsp-rdr-maxim-64', '5.0.13003-7.x86_64', '4a530e3b29bb6e45b03121c87353f1b6258f0d2e9b7f3976d07ae201b7632937'),
+    ('lsb-cprocsp-rdr-sobol-64', '5.0.13003-7.x86_64', 'c69013f9fdae72eea296f81b2a401339fb6ebce76d044c5312bd1ef947987581'),
+    ('lsb-cprocsp-rdr-vityaz-64', '5.0.13003-7.x86_64', 'f8a9656524d7d5c2efc2cf8d31ff6f35e311d7ed1f186dd96ff1f49b9de17353'),
+)
+
 KEY_ASSIGNMENT = re.compile(rb'^[ \t]*KPLIC[ \t]*=[ \t]*([^\r\n]*)', re.M)
 
 
@@ -73,7 +101,7 @@ def unpack_tar(source):
     return tarfile.open(fileobj=io.BytesIO(data), mode='r:')
 
 
-def from_install_archive(source):
+def from_install_archive(source, destination=None):
     try:
         with unpack_tar(source) as outer:
             wrappers = [member for member in outer if member.isfile()
@@ -92,6 +120,8 @@ def from_install_archive(source):
                 raise ValueError('Во встроенном архиве не найден файл rpm/i.sh с ключом.')
             with inner.extractfile(entries[0]) as script:
                 assignments = KEY_ASSIGNMENT.findall(script.read())
+            if destination is not None:
+                extract_packages(inner, destination)
     except (OSError, EOFError, tarfile.TarError, zlib.error):
         raise ValueError('Не удалось прочитать архив установки КриптоПро.') from None
     if len(assignments) == 1:
@@ -103,6 +133,99 @@ def from_install_archive(source):
         except (UnicodeDecodeError, ValueError):
             pass
     raise ValueError('В установщике должна быть одна строка KPLIC с серийным номером КриптоПро CSP.')
+
+
+def extract_packages(inner, destination):
+    members = {}
+    for member in inner.getmembers():
+        if not member.name.endswith('.rpm'):
+            continue
+        name = member.name.removeprefix('./')
+        if name in members or not member.isfile():
+            raise ValueError('В архиве найден повторяющийся или недопустимый RPM.')
+        members[name] = member
+    names = {f'rpm/{name}-{version}.rpm': digest for name, version, digest in RPM_PACKAGES}
+    if members.keys() != names.keys():
+        raise ValueError('Архив не содержит утверждённый комплект RPM КриптоПро для экзаменов.')
+    for path, digest in names.items():
+        with inner.extractfile(members[path]) as package:
+            data = package.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f'Контрольная сумма RPM {Path(path).name} не совпадает.')
+        (destination / Path(path).name).write_bytes(data)
+
+
+def installer_url(value):
+    try:
+        url = urlsplit(value)
+        if (not isinstance(value, str) or not value or len(value) > 4096 or url.scheme != 'https'
+                or not url.hostname or url.username is not None or url.password is not None or url.fragment
+                or any(char.isspace() or ord(char) < 32 for char in value)):
+            raise ValueError
+        _ = url.port
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError('Укажите HTTPS-ссылку на архив КриптоПро без учётных данных.') from None
+    return value
+
+
+class InstallerRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        return super().redirect_request(request, fp, code, message, headers, installer_url(newurl))
+
+
+def download_installer(url):
+    url = installer_url(url)
+    try:
+        request = Request(url, headers={'User-Agent': 'DNO-GIA-MOS12'})
+        with build_opener(InstallerRedirect()).open(request, timeout=20) as response:
+            data = response.read(ARCHIVE_LIMIT + 1)
+    except (OSError, ValueError):
+        raise RuntimeError('Не удалось скачать архив КриптоПро по HTTPS.') from None
+    if len(data) > ARCHIVE_LIMIT:
+        raise ValueError('Архив установки должен быть размером до 32 МиБ.')
+    return io.BytesIO(data)
+
+
+def installed_packages():
+    import printers
+
+    output = printers.checked('/usr/bin/rpm', '-qa', '--qf', '%{NAME}\t%{VERSION}-%{RELEASE}.%{ARCH}\n')
+    system = {tuple(line.split('\t', 1)) for line in output.splitlines()}
+    return [name for name, version, _ in RPM_PACKAGES if (name, version) in system]
+
+
+def install_bundle(report, *, path=None, url=None, serial=None):
+    import printers
+
+    if (path is None) == (url is None):
+        raise ValueError('Укажите один источник архива КриптоПро.')
+    report(0, 'Загрузка архива КриптоПро' if url else 'Чтение архива КриптоПро')
+    try:
+        source = download_installer(url) if url else os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb')
+    except OSError:
+        raise RuntimeError('Не удалось открыть архив КриптоПро.') from None
+    with source, tempfile.TemporaryDirectory(prefix='dno-cryptopro-') as folder:
+        if path is not None:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > ARCHIVE_LIMIT:
+                raise ValueError('Выберите обычный архив КриптоПро размером до 32 МиБ.')
+        report(1, 'Проверка комплекта RPM КриптоПро')
+        destination = Path(folder)
+        archive_serial = from_install_archive(source, destination)
+        key = parse_serial(serial) if serial else archive_serial
+        with printers.locked():
+            report(2, 'Установка пакетов КриптоПро')
+            if len(installed_packages()) != len(RPM_PACKAGES):
+                packages = [str(destination / f'{name}-{version}.rpm') for name, version, _ in RPM_PACKAGES]
+                subprocess.run(['/usr/bin/dnf', '-y', 'install', *packages], check=True, stdin=subprocess.DEVNULL)
+                if len(installed_packages()) != len(RPM_PACKAGES):
+                    raise RuntimeError('После установки найдены не все требуемые версии пакетов КриптоПро.')
+            report(3, 'Активация и проверка лицензии КриптоПро')
+            if canonical(key) not in query():
+                activate(key)
+        report(4, '')
+    print('Комплект КриптоПро установлен, лицензия подтверждена.', flush=True)
+    return 0
 
 
 def installed():

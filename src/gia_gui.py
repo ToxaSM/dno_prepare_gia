@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.13'
+APP_VERSION = '1.3.14'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -104,7 +104,7 @@ SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
 MIN_EXAM_KERNEL = (6, 12)
 STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
-                        'app-update', 'auto-printer', 'set-clock', 'station-install'}
+                        'app-update', 'auto-printer', 'set-clock', 'station-install', 'cryptopro-install'}
 
 
 def targeted_preparation_actions(mode, level):
@@ -160,6 +160,9 @@ def run_preparation(request):
     if exam_password is not None and not setup_actions.valid_exam_password_hash(exam_password):
         raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
     serial = request.get('cryptopro_serial')
+    crypto_installer = request.get('cryptopro_installer_url')
+    if crypto_installer is not None:
+        crypto_installer = cryptopro_license.installer_url(crypto_installer)
     if serial is not None:
         if not isinstance(serial, str):
             raise ValueError('Укажите серийный номер КриптоПро CSP.')
@@ -173,11 +176,11 @@ def run_preparation(request):
     stop_input = sys.stdin.fileno() if request.get('allow_stop') is True else None
     console_mode = request.get('console') is True
 
-    def report(completed, task):
+    def report(completed, task, scale=1):
         if console_mode:
-            print(f'[{completed * 100 // total:3d}%] {task}'.rstrip(), flush=True)
+            print(f'[{completed * 100 // (total * scale):3d}%] {task}'.rstrip(), flush=True)
         else:
-            print(PREPARATION_PROGRESS + json.dumps([completed, total, task], ensure_ascii=False), flush=True)
+            print(PREPARATION_PROGRESS + json.dumps([completed, total * scale, task], ensure_ascii=False), flush=True)
 
     report(0, 'Создание резервной копии Btrfs (/ и /home)')
     if not console_mode:
@@ -221,6 +224,9 @@ def run_preparation(request):
             elif step == 'refind':
                 setup_actions.configure_refind()
                 status = 0
+            elif step == 'cryptopro' and crypto_installer:
+                status = cryptopro_license.install_bundle(
+                    lambda stage, task: report(index * 4 + stage, task, 4), url=crypto_installer, serial=serial)
             else:
                 if step == 'cryptopro' and serial:
                     with printers.locked(timeout=5):
@@ -231,6 +237,13 @@ def run_preparation(request):
                     'shortcuts-stations', 'shortcuts-ides', 'gia-configs') else []
                 status = subprocess.run(['/bin/bash', str(CORE), '--step', step, *user_args, *scope_args],
                                         stdin=subprocess.DEVNULL).returncode
+                if step == 'cryptopro' and not status:
+                    count = len(cryptopro_license.installed_packages())
+                    total_crypto = len(cryptopro_license.RPM_PACKAGES)
+                    if count != total_crypto or not cryptopro_license.query():
+                        print(f'КриптоПро: {count}/{total_crypto} пакетов в нужных версиях, '
+                              'комплект или активация не подтверждены. Загрузите экзаменационный архив.', flush=True)
+                        status = 2
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f'Ошибка: {error}', flush=True)
             status = 1
@@ -288,6 +301,11 @@ def administrative(action, payload):
     elif action == 'station-install':
         package, _, version = payload.partition('/')
         return station_versions.install_station(package, version)
+    elif action == 'cryptopro-install':
+        def report(stage, task):
+            print(PREPARATION_PROGRESS + json.dumps([stage, 4, task], ensure_ascii=False), flush=True)
+
+        return cryptopro_license.install_bundle(report, path=payload)
     elif action == 'prepare':
         return run_preparation(json.loads(payload))
     elif action == 'prepare-piped':
@@ -407,6 +425,7 @@ def serve_backup_session():
                 result = setup_actions.host_state()
             elif request == {'action': 'cryptopro-status'}:
                 result = cryptopro_license.status(include_serial=True)
+                result['packages'] = cryptopro_license.installed_packages()
             elif request.get('action') in ('cryptopro-save', 'cryptopro-activate'):
                 with printers.locked():
                     serial = request.get('serial')
@@ -417,6 +436,7 @@ def serve_backup_session():
                     else:
                         cryptopro_license.save(serial)
                 result = cryptopro_license.status(include_serial=True)
+                result['packages'] = cryptopro_license.installed_packages()
             elif request == {'action': 'kernel-versions'}:
                 result = setup_actions.kernel_versions()
             elif request == {'action': 'reboot'}:
@@ -517,6 +537,8 @@ def gui(target_user, backup_session=None):
             'print': (((4, 6), (4, 2), (12, 2), (12, 6)), ((4, 11), (2, 11), (2, 6), (14, 6), (14, 11), (12, 11)),
                       ((4, 9), (12, 9), (12, 14), (4, 14), (4, 9))),
             'backup': (((2, 3), (14, 3), (14, 6), (2, 6), (2, 3)), ((3, 6), (3, 14), (13, 14), (13, 6)), ((6, 9), (10, 9))),
+            'crypto': (((3, 8), (13, 8), (13, 15), (3, 15), (3, 8)),
+                       ((5, 8), (5, 5), (7, 3), (9, 3), (11, 5), (11, 8)), ((8, 11), (8, 12))),
             'log': (((4, 2), (10, 2), (13, 5), (13, 14), (4, 14), (4, 2)), ((6, 8), (11, 8)), ((6, 11), (11, 11))),
             'play': (((5, 2), (13, 8), (5, 14), (5, 2)),),
             'chevron': (((4, 6), (8, 10), (12, 6)), ((4, 7), (8, 11), (12, 7))),
@@ -716,6 +738,7 @@ def gui(target_user, backup_session=None):
             self.license_startup_checked = False
             self.license_window = None
             self.license_state = {'installed': cryptopro_license.installed(), 'active': None, 'pending': False}
+            self.crypto_installing = False
             self.update_check_running = False
             self.about_dialog = None
             self.update_feedback = tk.StringVar(root)
@@ -746,6 +769,7 @@ def gui(target_user, backup_session=None):
             self.exam_password = None
             self.profile_answers = {}
             self.profile_crypto_serial = None
+            self.profile_crypto_installer_url = None
             self.system_crypto_serial = None
             self.preparation_answers = {}
             self.confirming_drop = False
@@ -792,6 +816,7 @@ def gui(target_user, backup_session=None):
                                        ('Ручная настройка', 'manual', self.build_manual),
                                        ('Принтеры', 'print', self.build_printers),
                                        ('Сканеры', 'scan', self.build_scanners),
+                                       ('КриптоПро', 'crypto', self.build_cryptopro),
                                        ('Резервные копии', 'backup', self.build_backups),
                                        ('Журнал', 'log', self.build_log)):
                 page = ttk.Frame(self.tabs)
@@ -802,8 +827,6 @@ def gui(target_user, backup_session=None):
                 button.pack(fill='x', pady=(0, 4))
                 self.nav_buttons[str(page)] = button
                 self.nav_icons[str(page)] = icon
-            self.crypto_activation = ttk.Button(navigation, command=self.show_license)
-            self.update_license_menu()
             self.tabs.bind('<<NotebookTabChanged>>', self.highlight_section)
             self.highlight_section()
             self.status = tk.StringVar(value='Готово к работе')
@@ -895,6 +918,9 @@ def gui(target_user, backup_session=None):
             if Path(path).suffix.casefold() == '.json':
                 self.root.after_idle(lambda: self.start_dropped_profile(Path(path)))
                 return True
+            if str(path).lower().endswith(('.tar.gz', '.tgz')):
+                self.root.after_idle(lambda: self.install_crypto_archive(path))
+                return True
             return self.show_license().load_file(path)
 
         def start_dropped_profile(self, path):
@@ -964,33 +990,26 @@ def gui(target_user, backup_session=None):
                     dialog, field = self.preparation_settings
                     if dialog.winfo_exists() and not field.get():
                         field.set(self.system_crypto_serial)
-            self.update_license_menu()
+            self.update_crypto_page()
             text, style = self.license_readiness()
             self.crypto_readiness.configure(text=text, style=style)
             if not self.license_startup_checked:
                 self.license_startup_checked = True
                 if (not state['active'] and not state['pending'] and not self.profile_crypto_serial
+                        and not self.profile_crypto_installer_url
                         and not self.closing.is_set()):
                     self.show_license()
 
-        def update_license_menu(self):
-            installed = self.license_state['installed']
-            if installed and self.license_state['active'] is not False:
-                self.crypto_activation.pack_forget()
-                return
-            self.crypto_activation.configure(text='Активация КриптоПро' if installed else 'Лицензия КриптоПро',
-                                             style='NavDanger.TButton' if installed else 'Nav.TButton')
-            self.crypto_activation.pack(fill='x', pady=(2, 4))
-
         def license_readiness(self):
-            if not self.license_state['installed']:
-                return 'КриптоПро CSP — не установлен', 'CardBad.TLabel'
+            packages = self.license_state.get('packages')
             active = self.license_state['active']
-            if active is None:
-                return 'КриптоПро CSP — проверка активации…', 'CardMuted.TLabel'
-            if active:
-                return '✓ КриптоПро CSP — активирован', 'CardGood.TLabel'
-            return '✗ КриптоПро CSP — не активирован', 'CardBad.TLabel'
+            total = len(cryptopro_license.RPM_PACKAGES)
+            if packages is None or active is None:
+                return 'КриптоПро — проверяется…', 'CardMuted.TLabel'
+            ready = len(packages) == total and active
+            license_note = 'активирован' if active else 'не активирован'
+            return (f'{"✓" if ready else "✗"} КриптоПро — {len(packages)}/{total} пакетов · {license_note}',
+                    'CardGood.TLabel' if ready else 'CardBad.TLabel')
 
         def show_about(self):
             if self.about_dialog is not None and self.about_dialog.winfo_exists():
@@ -1433,12 +1452,14 @@ def gui(target_user, backup_session=None):
 
         def current_profile(self):
             return preparation_profile.Profile(tuple(self.manual_selection()), self.profile_answers.copy(),
-                                               self.exam_password, self.profile_crypto_serial)
+                                               self.exam_password, self.profile_crypto_serial,
+                                               crypto_installer_url=self.profile_crypto_installer_url)
 
         def apply_profile(self, profile):
             self.profile_answers = profile.answers
             self.exam_password = profile.password_hash
             self.profile_crypto_serial = profile.crypto_serial
+            self.profile_crypto_installer_url = profile.crypto_installer_url
             self.set_manual_selection(profile.actions)
 
         def manual_selection_changed(self):
@@ -1484,7 +1505,7 @@ def gui(target_user, backup_session=None):
                     return
             if 'cryptopro' in selections:
                 profile.crypto_serial = profile.crypto_serial or self.system_crypto_serial
-                if not profile.crypto_serial:
+                if not profile.crypto_serial and not profile.crypto_installer_url:
                     serial = simpledialog.askstring('Ключ КриптоПро', 'Введите ключ КриптоПро или оставьте поле пустым.',
                                                       show='•', parent=self.root)
                     if serial is None:
@@ -1496,6 +1517,7 @@ def gui(target_user, backup_session=None):
                         return
             else:
                 profile.crypto_serial = None
+                profile.crypto_installer_url = None
             if selections:
                 reboot = messagebox.askyesnocancel('Профиль ручной подготовки',
                                                     preparation_profile.QUESTIONS['reboot'] + '?', parent=self.root)
@@ -1543,17 +1565,20 @@ def gui(target_user, backup_session=None):
             password = tk.StringVar(dialog)
             repeat = tk.StringVar(dialog)
             serial = tk.StringVar(dialog, self.profile_crypto_serial or self.system_crypto_serial or '')
+            installer = tk.StringVar(dialog, self.profile_crypto_installer_url or '')
             self.preparation_settings = dialog, serial
             remove_password = tk.BooleanVar(dialog)
             for offset, (label, value) in enumerate((('Новый пароль Examen', password), ('Повторите пароль Examen', repeat),
                                                      ('Ключ КриптоПро CSP', serial))):
                 ttk.Label(panel, text=label).grid(row=row + offset, column=0, sticky='w', pady=4)
                 ttk.Entry(panel, textvariable=value, width=22, show='•').grid(row=row + offset, column=1, sticky='ew')
+            ttk.Label(panel, text='Ссылка на архив КриптоПро').grid(row=row + 3, column=0, sticky='w', pady=4)
+            ttk.Entry(panel, textvariable=installer, width=22).grid(row=row + 3, column=1, sticky='ew')
             if self.exam_password:
                 ttk.Checkbutton(panel, text='Удалить сохранённый пароль Examen', variable=remove_password).grid(
-                    row=row + 3, column=0, columnspan=2, sticky='w', pady=4)
+                    row=row + 4, column=0, columnspan=2, sticky='w', pady=4)
             controls = ttk.Frame(panel)
-            controls.grid(row=row + 4, column=0, columnspan=2, sticky='e', pady=(10, 0))
+            controls.grid(row=row + 5, column=0, columnspan=2, sticky='e', pady=(10, 0))
 
             def save(export=False):
                 try:
@@ -1568,6 +1593,8 @@ def gui(target_user, backup_session=None):
                     elif remove_password.get():
                         profile.password_hash = None
                     profile.crypto_serial = cryptopro_license.parse_serial(serial.get()) if serial.get().strip() else None
+                    url = installer.get().strip()
+                    profile.crypto_installer_url = cryptopro_license.installer_url(url) if url else None
                     if export:
                         self.export_manual_profile(profile, parent=dialog)
                         return
@@ -1628,6 +1655,80 @@ def gui(target_user, backup_session=None):
                                             style='Action.TButton')
             self.pack_action_rows(controls, (self.scanner_refresh, self.scanner_setup))
 
+        def build_cryptopro(self, tab):
+            self.crypto_tab = tab
+            self.tabs.add(tab, text='КриптоПро')
+            ttk.Label(tab, text='КриптоПро', style='Title.TLabel').pack(anchor='w', pady=(0, 10))
+            controls = ttk.Frame(tab)
+            controls.pack(side='bottom', fill='x', pady=(7, 0))
+            self.crypto_archive_button = ttk.Button(controls, text='Установить из архива…',
+                                                    command=self.choose_crypto_archive, style='Action.TButton')
+            self.crypto_key_button = ttk.Button(controls, text='Ввести ключ…', command=self.show_license)
+            self.pack_action_rows(controls, (self.crypto_archive_button, self.crypto_key_button))
+            self.crypto_summary = ttk.Label(tab, style='Muted.TLabel')
+            self.crypto_summary.pack(anchor='w', pady=(0, 8))
+            tab.bind('<Configure>', lambda event: self.crypto_summary.configure(wraplength=max(1, event.width - 8)))
+            table = ttk.Frame(tab)
+            table.pack(fill='both', expand=True)
+            self.crypto_tree = ttk.Treeview(table, columns=('package', 'version', 'state'), show='headings')
+            for column, title, width, minimum in (('package', 'Пакет', 275, 215),
+                                                   ('version', 'Комплект', 165, 155),
+                                                   ('state', 'Статус', 145, 115)):
+                self.crypto_tree.heading(column, text=title)
+                self.crypto_tree.column(column, width=width, minwidth=minimum)
+            self.place_scrollable_tree(table, self.crypto_tree)
+            self.update_crypto_page()
+
+        def update_crypto_page(self):
+            text, _ = self.license_readiness()
+            self.crypto_summary.configure(text=text)
+            packages = self.license_state.get('packages')
+            installed = set(packages or [])
+            for name, version, _ in cryptopro_license.RPM_PACKAGES:
+                state = 'Проверяется…' if packages is None else 'Установлен' if name in installed else 'Не подтверждён'
+                row = (name, version, state)
+                if self.crypto_tree.exists(name):
+                    self.crypto_tree.item(name, values=row)
+                else:
+                    self.crypto_tree.insert('', 'end', iid=name, values=row)
+
+        def choose_crypto_archive(self):
+            path = filedialog.askopenfilename(parent=self.root, title='Архив установки КриптоПро',
+                                              filetypes=(('Архивы установки', ('*.tar.gz', '*.tgz')), ('Все файлы', '*')))
+            if path:
+                self.install_crypto_archive(path)
+
+        def install_crypto_archive(self, path):
+            if self.busy or self.testing_environments or self.finalizing_network or self.pending_network:
+                messagebox.showinfo('КриптоПро', 'Дождитесь завершения текущей операции.', parent=self.root)
+                return
+            if not messagebox.askokcancel('Установка КриптоПро',
+                                          'Установить комплект КриптоПро и активировать ключом из выбранного архива?',
+                                          parent=self.root):
+                return
+            self.tabs.select(self.crypto_tab)
+            self.crypto_installing = True
+
+            def install():
+                try:
+                    return self.stream('app', 'cryptopro-install', path)
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    self.post_event(('log', 'Не удалось запустить установку КриптоПро.'))
+                    return 1
+
+            def done(code):
+                self.crypto_installing = False
+                self.action_done('Установка КриптоПро', code, refresh_checks=False)
+                self.check_readiness()
+                if code == 0:
+                    messagebox.showinfo('КриптоПро', 'Установка завершена. Комплект установлен, лицензия активирована.',
+                                        parent=self.root)
+                else:
+                    messagebox.showerror('КриптоПро', 'Установка или активация завершилась с ошибкой. Подробности в журнале.',
+                                         parent=self.root)
+
+            self.execute('Установка КриптоПро…', install, done, determinate=True)
+
         def build_backups(self, tab):
             self.backups_tab = tab
             self.tabs.add(tab, text='Резервные копии')
@@ -1662,7 +1763,7 @@ def gui(target_user, backup_session=None):
                                                  ('reason', 'Создание', 215, 155)):
                 self.backup_tree.heading(column, text=name)
                 self.backup_tree.column(column, width=width, minwidth=minimum)
-            self.place_backup_tree(table, self.backup_tree)
+            self.place_scrollable_tree(table, self.backup_tree)
             self.backup_tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
             self.build_file_backups('desktop', 'Копии рабочего стола', (('date', 'Дата и время'),))
             self.build_file_backups('configs', 'Копии конфигураций ГИА',
@@ -1703,11 +1804,11 @@ def gui(target_user, backup_session=None):
             for key, label in columns:
                 tree.heading(key, text=label)
                 tree.column(key, minwidth=165 if key == 'date' else 155)
-            self.place_backup_tree(table, tree)
+            self.place_scrollable_tree(table, tree)
             tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
             self.file_backup_tables[kind] = page, tree, summary, {}, refresh, restore
 
-        def place_backup_tree(self, table, tree):
+        def place_scrollable_tree(self, table, tree):
             table.columnconfigure(0, weight=1)
             table.rowconfigure(0, weight=1)
             tree.grid(row=0, column=0, sticky='nsew')
@@ -1971,7 +2072,9 @@ def gui(target_user, backup_session=None):
             self.backup_delete.configure(state='normal' if can_change_backups and selected_backup else 'disabled')
             self.backup_restore.configure(state='normal' if can_change_backups and selected_backup and not self.backup_problem
                                           else 'disabled')
-            can_stop = (self.preparing and not self.stop_requested) or self.pending_network
+            for button in (self.crypto_archive_button, self.crypto_key_button):
+                button.configure(state='disabled' if preparing_blocked else 'normal')
+            can_stop = (self.preparing and not self.stop_requested and not self.crypto_installing) or self.pending_network
             self.stop_preparation.configure(state='normal' if can_stop and not self.applying_network else 'disabled')
             for _, tree, _, _, refresh, restore in self.file_backup_tables.values():
                 refresh.configure(state='disabled' if blocked else 'normal')
@@ -2197,11 +2300,14 @@ def gui(target_user, backup_session=None):
                     self.post_event(('check-host', host))
                 except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
                     self.post_event(('log', f'Настройки компьютера: {error}'))
-                if backup_session:
-                    try:
-                        self.post_event(('license-state', backup_session.request({'action': 'cryptopro-status'})))
-                    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
-                        self.post_event(('log', f'Статус лицензии КриптоПро: {error}'))
+                try:
+                    if backup_session:
+                        license_state = backup_session.request({'action': 'cryptopro-status'})
+                    else:
+                        license_state = dict(cryptopro_license.status(), packages=cryptopro_license.installed_packages())
+                    self.post_event(('license-state', license_state))
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                    self.post_event(('log', f'Статус КриптоПро: {error}'))
                 try:
                     check('time', setup_actions.time_synchronized)
                     online = diagnostics.attempt(diagnostics.internet)
@@ -2620,6 +2726,7 @@ def gui(target_user, backup_session=None):
 
         def stream(self, kind, *params):
             preparation = kind == 'app' and params and params[0] == 'prepare'
+            show_progress = preparation or (kind == 'app' and params and params[0] == 'cryptopro-install')
 
             def started(cancel):
                 with self.preparation_lock:
@@ -2628,7 +2735,7 @@ def gui(target_user, backup_session=None):
                         self.send_stop_command()
 
             def receive(line):
-                if preparation and line.startswith(PREPARATION_PROGRESS):
+                if show_progress and line.startswith(PREPARATION_PROGRESS):
                     try:
                         completed, total, task = json.loads(line[len(PREPARATION_PROGRESS):])
                         if (type(completed) is int and type(total) is int and 0 <= completed <= total
@@ -2815,9 +2922,11 @@ def gui(target_user, backup_session=None):
                         return
                 if password_hash:
                     request['examen_password_hash'] = password_hash
-            serial = profile.crypto_serial or self.system_crypto_serial
+            serial = profile.crypto_serial or (None if profile.crypto_installer_url else self.system_crypto_serial)
             if serial and 'cryptopro' in selected:
                 request['cryptopro_serial'] = serial
+            if profile.crypto_installer_url and 'cryptopro' in selected:
+                request['cryptopro_installer_url'] = profile.crypto_installer_url
             payload = json.dumps(request)
             self.preparation_answers = answers
             prepare_hardware = full or (automatic and (answers.get('printer') or answers.get('scanner')))
@@ -3269,7 +3378,7 @@ def main():
     modes.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'auto-printer', 'reboot', 'software-plan', 'software-install',
                                             'backups', 'backup-session', 'network-restore', 'network-final',
                                             'sync-clock', 'set-clock', 'kernel-install', 'prepare', 'prepare-piped',
-                                            'app-update', 'station-install'),
+                                            'app-update', 'station-install', 'cryptopro-install'),
                         help=argparse.SUPPRESS)
     exam_modes = parser.add_mutually_exclusive_group()
     exam_modes.add_argument('-print', dest='exam_mode', action='store_const', const='written',

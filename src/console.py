@@ -102,7 +102,9 @@ def show_readiness(user=None, *, system=False, exams=None):
     license_state = cryptopro_license.status()
     license_note = 'активирован' if license_state['active'] else (
         'не активирован' if license_state['installed'] else 'не установлен')
-    print(f'\nКриптоПро CSP: {license_note}', flush=True)
+    packages, total_crypto = len(cryptopro_license.installed_packages()), len(cryptopro_license.RPM_PACKAGES)
+    crypto_ready = license_state['active'] and packages == total_crypto
+    print(f'\nКриптоПро CSP: {packages}/{total_crypto} пакетов · {license_note}', flush=True)
     printer = diagnostics.attempt(diagnostics.configured_printer)
     power = diagnostics.attempt(diagnostics.power_saving)
     results = diagnostics.exam_results(satisfied, printer, power, tests)
@@ -115,7 +117,7 @@ def show_readiness(user=None, *, system=False, exams=None):
         for state, detail in checks.checks:
             marker = '✓' if state is True else '✗' if state is False else '—'
             print(f'  {marker} {detail}')
-    return 0 if system or all(state is True for checks in results.values() for state, _ in checks.checks) else 1
+    return 0 if system or (crypto_ready and all(state is True for checks in results.values() for state, _ in checks.checks)) else 1
 
 
 def prepare(args, run_preparation, action_names, conditional, choose_user, *, scope=None):
@@ -160,6 +162,8 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         request['examen_password_hash'] = profile.password_hash
     if profile.crypto_serial and 'cryptopro' in selected:
         request['cryptopro_serial'] = profile.crypto_serial
+    if profile.crypto_installer_url and 'cryptopro' in selected:
+        request['cryptopro_installer_url'] = profile.crypto_installer_url
     code = run_preparation(request)
     if code not in (0, 2):
         return code

@@ -33,6 +33,7 @@ class Profile:
     password_hash: str = field(default=None, repr=False)
     crypto_serial: str = field(default=None, repr=False)
     mode: str = None
+    crypto_installer_url: str = field(default=None, repr=False)
 
 
 class HTTPSRedirect(HTTPRedirectHandler):
@@ -85,7 +86,10 @@ def read(source):
     mode = value.get('mode')
     if mode not in (None, 'full', 'manual'):
         raise ValueError('Неизвестный режим профиля подготовки.')
-    return Profile(tuple(dict.fromkeys(actions)), answers, password, serial, mode)
+    installer = value.get('cryptopro_installer_url')
+    if installer is not None:
+        installer = cryptopro_license.installer_url(installer)
+    return Profile(tuple(dict.fromkeys(actions)), answers, password, serial, mode, installer)
 
 
 def write(path, profile):
@@ -99,6 +103,8 @@ def write(path, profile):
         data['examen_password_hash'] = profile.password_hash
     if profile.crypto_serial:
         data['cryptopro_serial'] = profile.crypto_serial
+    if profile.crypto_installer_url:
+        data['cryptopro_installer_url'] = cryptopro_license.installer_url(profile.crypto_installer_url)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.gia-profile-', delete=False,

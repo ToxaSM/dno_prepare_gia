@@ -146,9 +146,6 @@ def inventory():
                                                    for package in installed.get(need.name, []))}
     if exam_software.eclipse_archive_installed():
         satisfied.add('eclipse-jdt')
-    crypto = printers.checked('rpm', '-qa', '--qf', '%{NAME}\n')
-    if re.search(r'^(?:lsb-)?cprocsp-base(?:[-_][a-z0-9]+)*$', crypto, re.M | re.I):
-        satisfied.add('cryptopro')
     return installed, satisfied
 
 
@@ -177,11 +174,9 @@ def exam_results(satisfied, printer, power, tests):
                     'Среды требуют проверки: ' + ', '.join(incomplete))
         return True, 'Выполнение тестового кода и запуск графических сред подтверждены.'
 
-    crypto_state = None if satisfied is None else 'cryptopro' in satisfied
-    crypto = (crypto_state, 'КриптоПРО: ' + ('установлен' if crypto_state else 'не установлен' if crypto_state is False else 'проверяется'))
     return dict(zip(EXAMS, (
-        ExamReadiness((station('GIA09_PPE_MSK'), crypto), printer),
-        ExamReadiness((station('GIA11_PPE'), crypto), printer),
-        ExamReadiness((station('koge'), crypto), programming('koge'), (installed_software('koge', satisfied), power)),
-        ExamReadiness((station('GIA11_PPE'), crypto), programming('kege'), (installed_software('kege', satisfied), power)),
+        ExamReadiness((station('GIA09_PPE_MSK'),), printer),
+        ExamReadiness((station('GIA11_PPE'),), printer),
+        ExamReadiness((station('koge'),), programming('koge'), (installed_software('koge', satisfied), power)),
+        ExamReadiness((station('GIA11_PPE'),), programming('kege'), (installed_software('kege', satisfied), power)),
     )))
