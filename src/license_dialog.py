@@ -52,10 +52,11 @@ class LicenseDialog(tk.Toplevel):
         ttk.Label(frame, text='Серийный номер КриптоПро CSP').pack(anchor='w')
         entry = ttk.Entry(frame, textvariable=self.serial, width=45, show='•')
         entry.pack(fill='x', pady=(5, 8))
-        file_button = ttk.Button(frame, text='Выбрать файл…', command=self.choose)
+        file_button = ttk.Button(frame, text='Выбрать файл или архив…', command=self.choose)
         file_button.pack(anchor='w')
         if supports_drop:
-            drop = ttk.Label(frame, text='Перетащите сюда текстовый файл с ключом', padding=(8, 12))
+            drop = ttk.Label(frame, text='Перетащите сюда файл с ключом или архив установки', padding=(8, 12),
+                             wraplength=325)
             drop.pack(fill='x', pady=(5, 0))
             target(self, self.load_file)
             target(drop, self.load_file)
@@ -71,7 +72,9 @@ class LicenseDialog(tk.Toplevel):
         entry.focus_set()
 
     def choose(self):
-        path = filedialog.askopenfilename(parent=self, title='Выбрать файл с ключом КриптоПро')
+        path = filedialog.askopenfilename(
+            parent=self, title='Выбрать файл с ключом или архив КриптоПро',
+            filetypes=(('Файлы с ключом и архивы', ('*.txt', '*.tar.gz', '*.tgz')), ('Все файлы', '*')))
         if path:
             self.load_file(path)
 
