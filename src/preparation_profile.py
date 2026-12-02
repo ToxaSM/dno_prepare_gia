@@ -106,10 +106,10 @@ def write(path, profile):
         data['answers'] = profile.answers
     if profile.password_hash:
         data['examen_password_hash'] = profile.password_hash
-    if profile.crypto_serial:
-        data['cryptopro_serial'] = profile.crypto_serial
     if profile.crypto_installer_url:
         data['cryptopro_installer_url'] = cryptopro_license.installer_url(profile.crypto_installer_url)
+    if profile.crypto_serial:
+        data['cryptopro_serial'] = profile.crypto_serial
     if profile.autologin_user is not None:
         data['autologin_user'] = setup_actions.autologin_name(profile.autologin_user)
     temporary = None

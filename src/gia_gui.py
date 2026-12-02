@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.18'
+APP_VERSION = '1.3.19'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -1497,6 +1497,8 @@ def gui(target_user, backup_session=None):
                                                 parent=parent)
             if path:
                 try:
+                    if profile.crypto_installer_url:
+                        profile.crypto_serial = None
                     preparation_profile.write(Path(path), profile)
                 except OSError as error:
                     messagebox.showerror('Не удалось сохранить профиль', str(error), parent=parent)
@@ -1528,19 +1530,7 @@ def gui(target_user, backup_session=None):
                 profile.password_hash = self.request_exam_password()
                 if profile.password_hash is None:
                     return
-            if 'cryptopro' in selections:
-                profile.crypto_serial = profile.crypto_serial or self.system_crypto_serial
-                if not profile.crypto_serial and not profile.crypto_installer_url:
-                    serial = simpledialog.askstring('Ключ КриптоПро', 'Введите ключ КриптоПро или оставьте поле пустым.',
-                                                      show='•', parent=self.root)
-                    if serial is None:
-                        return
-                    try:
-                        profile.crypto_serial = cryptopro_license.parse_serial(serial) if serial.strip() else None
-                    except ValueError as error:
-                        messagebox.showerror('Ключ КриптоПро', str(error), parent=self.root)
-                        return
-            else:
+            if 'cryptopro' not in selections:
                 profile.crypto_serial = None
                 profile.crypto_installer_url = None
             if selections:
@@ -1613,16 +1603,17 @@ def gui(target_user, backup_session=None):
             row += 1
             password = tk.StringVar(dialog)
             repeat = tk.StringVar(dialog)
-            serial = tk.StringVar(dialog, self.profile_crypto_serial or self.system_crypto_serial or '')
             installer = tk.StringVar(dialog, self.profile_crypto_installer_url or '')
+            serial = tk.StringVar(dialog, '' if installer.get() else self.profile_crypto_serial or self.system_crypto_serial or '')
             self.preparation_settings = dialog, serial
             remove_password = tk.BooleanVar(dialog)
-            for offset, (label, value) in enumerate((('Новый пароль Examen', password), ('Повторите пароль Examen', repeat),
-                                                     ('Ключ КриптоПро CSP', serial))):
+            for offset, (label, value) in enumerate((('Новый пароль Examen', password), ('Повторите пароль Examen', repeat))):
                 ttk.Label(panel, text=label).grid(row=row + offset, column=0, sticky='w', pady=4)
                 ttk.Entry(panel, textvariable=value, width=22, show='•').grid(row=row + offset, column=1, sticky='ew')
-            ttk.Label(panel, text='Ссылка на архив КриптоПро').grid(row=row + 3, column=0, sticky='w', pady=4)
-            ttk.Entry(panel, textvariable=installer, width=22).grid(row=row + 3, column=1, sticky='ew')
+            ttk.Label(panel, text='Ссылка на архив КриптоПро').grid(row=row + 2, column=0, sticky='w', pady=4)
+            ttk.Entry(panel, textvariable=installer, width=22).grid(row=row + 2, column=1, sticky='ew')
+            ttk.Label(panel, text='Ключ КриптоПро CSP (необязательно)').grid(row=row + 3, column=0, sticky='w', pady=4)
+            ttk.Entry(panel, textvariable=serial, width=22, show='•').grid(row=row + 3, column=1, sticky='ew')
             if self.exam_password:
                 ttk.Checkbutton(panel, text='Удалить сохранённый пароль Examen', variable=remove_password).grid(
                     row=row + 4, column=0, columnspan=2, sticky='w', pady=4)
@@ -1643,9 +1634,10 @@ def gui(target_user, backup_session=None):
                         profile.password_hash = setup_actions.exam_password_hash(password.get())
                     elif remove_password.get():
                         profile.password_hash = None
-                    profile.crypto_serial = cryptopro_license.parse_serial(serial.get()) if serial.get().strip() else None
                     url = installer.get().strip()
                     profile.crypto_installer_url = cryptopro_license.installer_url(url) if url else None
+                    key = serial.get().strip()
+                    profile.crypto_serial = cryptopro_license.parse_serial(key) if key and not url else None
                     if export:
                         self.export_manual_profile(profile, parent=dialog)
                         return
