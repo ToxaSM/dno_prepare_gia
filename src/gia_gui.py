@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.17'
+APP_VERSION = '1.3.18'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -103,7 +103,6 @@ EXAM_MODES = {'written': 'письменным экзаменам', 'computer': 
 EXAM_CHOICES = {'9': 'ГИА-9', '11': 'ГИА-11', 'both': 'Оба экзамена'}
 SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
-MIN_EXAM_KERNEL = (6, 12)
 STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
                         'app-update', 'auto-printer', 'set-clock', 'station-install', 'cryptopro-install'}
 
@@ -771,6 +770,7 @@ def gui(target_user, backup_session=None):
             self.environment_dialog = None
             self.host_flags = {}
             self.satisfied_packages = None
+            self.station_version_checks = {}
             self.devices = []
             self.backup_rows = []
             self.backup_status = ''
@@ -1336,20 +1336,8 @@ def gui(target_user, backup_session=None):
             release = os.uname().release
             ttk.Label(info, text='Ядро Linux', style='CardMuted.TLabel').grid(row=12, column=0, sticky='w', pady=2, padx=(0, 10))
             ttk.Label(info, text=release, style='Card.TLabel', wraplength=145).grid(row=12, column=1, sticky='w')
-            minimum = '.'.join(map(str, MIN_EXAM_KERNEL))
-            note = f'Для экзаменов рекомендовано ядро {minimum} и новее.'
-            note_style = 'CardMuted.TLabel'
-            version = re.match(r'^(\d+)\.(\d+)', release)
-            if version:
-                if tuple(map(int, version.groups())) >= MIN_EXAM_KERNEL:
-                    note, note_style = '✓ ' + note, 'CardGood.TLabel'
-                else:
-                    note = f'Ядро ниже рекомендованного для экзаменов ({minimum}).'
-                    note_style = 'CardWarn.TLabel'
-            ttk.Label(info, text=note, style=note_style, wraplength=260).grid(
-                row=13, column=0, columnspan=2, sticky='w', pady=(1, 4))
             self.kernel_update = ttk.Button(info, text='Обновить ядро…', command=self.choose_kernel, style='Panel.TButton')
-            self.kernel_update.grid(row=14, column=0, columnspan=2, sticky='ew', pady=2)
+            self.kernel_update.grid(row=13, column=0, columnspan=2, sticky='ew', pady=2)
             readiness = ttk.Frame(dashboard, padding=(15, 14), style='Card.TFrame')
             readiness.grid(row=0, column=0, sticky='new', padx=(0, 12))
             readiness.columnconfigure((1, 2), weight=1)
@@ -1375,9 +1363,9 @@ def gui(target_user, backup_session=None):
                 ttk.Frame(readiness, height=1, style='Divider.TFrame').grid(
                     row=row + 1, column=0, columnspan=3, sticky='ew')
             license_text, license_style = self.license_readiness()
-            self.crypto_readiness = ttk.Label(readiness, text=license_text, style=license_style, wraplength=305)
+            self.crypto_readiness = ttk.Label(readiness, text=license_text, style=license_style)
             self.crypto_readiness.grid(row=10, column=0, columnspan=3, sticky='w', pady=(9, 0))
-            self.environment_last_check = ttk.Label(readiness, style='CardMuted.TLabel', wraplength=305)
+            self.environment_last_check = ttk.Label(readiness, style='CardMuted.TLabel')
             self.environment_last_check.grid(row=11, column=0, columnspan=3, sticky='w', pady=(4, 0))
             self.environment_reminder = ttk.Label(readiness, style='CardWarn.TLabel', wraplength=305,
                                                   text='Среды проверялись больше месяца назад. Рекомендуется проверить их ещё раз.')
@@ -2397,6 +2385,7 @@ def gui(target_user, backup_session=None):
             self.checking = True
             self.check_again.state(['disabled'])
             self.check_results.clear()
+            self.station_version_checks.clear()
             self.update_readiness_labels()
             self.append('Проверка готовности к экзаменам…')
             check_stations = not self.station_check_started
@@ -2423,6 +2412,12 @@ def gui(target_user, backup_session=None):
                     check('time', setup_actions.time_synchronized)
                     online = diagnostics.attempt(diagnostics.internet)
                     self.post_event(('check-result', 'internet', online))
+                    snapshot = None
+                    try:
+                        snapshot = station_versions.audit(online[0] is True)
+                        self.post_event(('check-station-versions', station_versions.readiness(snapshot)))
+                    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                        self.post_event(('log', f'Сверка версий станций: {error}'))
                     check('printer', diagnostics.configured_printer)
                     check('power', diagnostics.power_saving)
                     try:
@@ -2434,9 +2429,9 @@ def gui(target_user, backup_session=None):
                         self.post_event(('check-inventory', satisfied, installed))
                     check('repos', diagnostics.repositories)
                     check('scanner', scanner.status)
-                    if check_stations:
+                    if check_stations and snapshot is not None:
                         try:
-                            self.post_event(('station-versions', station_versions.deviations(online[0] is True)))
+                            self.post_event(('station-versions', station_versions.deviations(online[0] is True, snapshot)))
                         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
                             self.post_event(('log', f'Сверка версий станций: {error}'))
                 finally:
@@ -2473,6 +2468,8 @@ def gui(target_user, backup_session=None):
                         self.opened_environments.pop(name)
                 self.available_environments = set(versions)
                 self.environment_versions = versions
+            elif kind == 'check-station-versions':
+                self.station_version_checks = values[0]
             elif kind == 'check-host':
                 self.host_flags = values[0]
                 for action, flag in CONDITIONAL_ACTIONS.items():
@@ -2714,7 +2711,8 @@ def gui(target_user, backup_session=None):
         def readiness_results(self):
             waiting = (None, 'Проверка не завершена.')
             return diagnostics.exam_results(self.satisfied_packages, self.check_results.get('printer', waiting),
-                                            self.check_results.get('power', waiting), self.environment_results)
+                                            self.check_results.get('power', waiting), self.environment_results,
+                                            self.station_version_checks)
 
         def update_environment_history_label(self):
             records = [record for name, record in self.environment_history.items()
@@ -2723,7 +2721,7 @@ def gui(target_user, backup_session=None):
                 last = max(record.checked_at for record in records).astimezone()
                 self.environment_last_check.configure(text=f'Последняя проверка сред — {last:%d.%m.%Y %H:%M}')
             else:
-                self.environment_last_check.configure(text='Проверка сред ещё не выполнялась для установленных версий')
+                self.environment_last_check.configure(text='Установленные среды ещё не проверены')
             today = datetime.now().date()
             overdue = sum(record.outdated(today) for record in records)
             if overdue:

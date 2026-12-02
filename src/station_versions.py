@@ -109,13 +109,28 @@ def repository_versions(packages):
             for name, versions in available.items()}
 
 
-def deviations(online):
+def audit(online):
     installed = installed_versions()
-    stations = []
-    for row in reference(online):
-        actual = installed.get(row['package'], set())
-        if actual or not row.get('optional', False):
-            stations.append((row, tuple(sorted(actual))))
+    return [(row, tuple(sorted(installed.get(row['package'], ())))) for row in reference(online)]
+
+
+def readiness(snapshot):
+    results = {}
+    for row, actual in snapshot:
+        expected = row['version']
+        version = ', '.join(actual) or 'станция не установлена'
+        name = row['name']
+        match = actual == (expected,)
+        detail = (f'{name}: версия {expected} соответствует справочнику.' if match
+                  else f'{name}: требуется версия {expected}, на ПК — {version}.')
+        results[row['package']] = match, detail
+    return results
+
+
+def deviations(online, snapshot=None):
+    if snapshot is None:
+        snapshot = audit(online)
+    stations = [(row, actual) for row, actual in snapshot if actual or not row.get('optional', False)]
     if not stations:
         return []
 

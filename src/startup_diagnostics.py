@@ -156,8 +156,10 @@ def installed_software(profile, satisfied):
     return (False, 'Отсутствуют нужные версии: ' + ', '.join(missing)) if missing else (True, 'Комплект ПО установлен.')
 
 
-def exam_results(satisfied, printer, power, tests):
+def exam_results(satisfied, printer, power, tests, station_checks=None):
     def station(name):
+        if station_checks is not None:
+            return station_checks.get(name, (None, f'{name}: соответствие версии справочнику не подтверждено.'))
         state = None if satisfied is None else name in satisfied
         return (state, f'{name}: ' + ('установлен' if state else 'не установлен' if state is False else 'проверяется'))
 

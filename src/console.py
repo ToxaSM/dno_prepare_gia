@@ -15,6 +15,7 @@ import printers
 import scanner
 import setup_actions
 import startup_diagnostics as diagnostics
+import station_versions
 
 
 def configure_printer():
@@ -76,6 +77,7 @@ def check_environments():
 
 
 def show_readiness(user=None, *, system=False, exams=None):
+    online = diagnostics.attempt(diagnostics.internet)
     if system:
         os_name = next((line.split('=', 1)[1].strip('"') for line in
                         Path('/etc/os-release').read_text(encoding='utf-8').splitlines()
@@ -84,7 +86,8 @@ def show_readiness(user=None, *, system=False, exams=None):
         print(f'Имя ПК: {host.nodename}\nОС: {os_name}\nПользователь: {user or pwd.getpwuid(os.getuid()).pw_name}')
         print(f'Ядро: {host.release}\nСвободно на /: {shutil.disk_usage("/").free / 2**30:.1f} ГиБ')
         print(f'Местное время: {datetime.now().astimezone():%d.%m.%Y %H:%M:%S %Z}')
-        for title, operation in (('Интернет', diagnostics.internet), ('Репозитории МОС', diagnostics.repositories),
+        print(f'Интернет: {online[1]}', flush=True)
+        for title, operation in (('Репозитории МОС', diagnostics.repositories),
                                  ('Синхронизация времени', setup_actions.time_synchronized)):
             print(f'{title}: {diagnostics.attempt(operation)[1]}', flush=True)
     try:
@@ -100,15 +103,20 @@ def show_readiness(user=None, *, system=False, exams=None):
         history = {}
     tests = {name: (record.state, record.detail) for name, record in history.items()
              if versions.get(name) == record.versions}
-    license_state = cryptopro_license.status()
-    license_note = 'активирован' if license_state['active'] else (
-        'не активирован' if license_state['installed'] else 'не установлен')
+    license_active = bool(cryptopro_license.query())
+    license_note = 'активирован' if license_active else (
+        'не активирован' if cryptopro_license.installed() else 'не установлен')
     packages, total_crypto = len(cryptopro_license.installed_packages()), len(cryptopro_license.RPM_PACKAGES)
-    crypto_ready = license_state['active'] and packages == total_crypto
+    crypto_ready = license_active and packages == total_crypto
     print(f'\nКриптоПро CSP: {packages}/{total_crypto} пакетов · {license_note}', flush=True)
     printer = diagnostics.attempt(diagnostics.configured_printer)
     power = diagnostics.attempt(diagnostics.power_saving)
-    results = diagnostics.exam_results(satisfied, printer, power, tests)
+    try:
+        station_checks = station_versions.readiness(station_versions.audit(online[0] is True))
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f'Сверка версий станций: {error}', flush=True)
+        station_checks = {}
+    results = diagnostics.exam_results(satisfied, printer, power, tests, station_checks)
     if exams:
         results = {name: checks for name, checks in results.items() if name in exams}
     print('Готовность к экзаменам', flush=True)
