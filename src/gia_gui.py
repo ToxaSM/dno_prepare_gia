@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.21'
+APP_VERSION = '1.3.22'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -3228,7 +3228,7 @@ def gui(target_user, backup_session=None):
                     else:
                         self.finish_preparation_network()
                     return
-                self.action_done(title, code)
+                self.action_done(title, code, completed=percent == 100)
                 if code in (0, 2) or (code == 1 and percent == 100):
                     if prepare_hardware:
                         self.finish_full_preparation(code)
@@ -3389,7 +3389,7 @@ def gui(target_user, backup_session=None):
             title, code, _, _ = self.pending_network
             self.cancel_final_network()
             self.show_preparation_complete()
-            self.action_done(title, code, refresh_checks=False)
+            self.action_done(title, code, refresh_checks=False, completed=True)
             self.status.set(self.status.get() + ' Отключение сети пропущено.')
             self.offer_restart(code)
 
@@ -3446,7 +3446,12 @@ def gui(target_user, backup_session=None):
                     title, code, _, _ = preparation
                     self.show_preparation_complete()
                     result = code if network_code == 0 else 1
-                    self.action_done(title, result, refresh_checks=False)
+                    if network_code != 0:
+                        self.append(f'Заключительный шаг отключения сети завершился с кодом {network_code}.')
+                    elif code == 1:
+                        self.append('Отключение сети выполнено. Ошибки предыдущих действий перечислены выше '
+                                    'в строке «Требуют повторного запуска».')
+                    self.action_done(title, result, refresh_checks=False, completed=True)
                     self.offer_restart(result)
                 elif network_code == 0:
                     self.status.set('Интернет отключён.')
@@ -3484,13 +3489,15 @@ def gui(target_user, backup_session=None):
 
             threading.Thread(target=watch, daemon=True).start()
 
-        def action_done(self, label, code, refresh_checks=True):
+        def action_done(self, label, code, refresh_checks=True, *, completed=False):
             if code == 0:
                 self.status.set(f'{label} — готово.')
             elif code == 2:
                 self.status.set(f'{label} — есть предупреждения. Подробности в журнале.')
             elif code == 130:
                 self.status.set(f'{label} — остановлено.')
+            elif code == 1 and completed:
+                self.status.set(f'{label} — завершено с ошибками. Подробности в журнале.')
             else:
                 self.status.set(f'{label} — ошибка или отмена, код {code}. Подробности в журнале.')
             if refresh_checks and code in (0, 1, 2, 130):
@@ -3686,7 +3693,7 @@ def gui(target_user, backup_session=None):
             status = {0: 'Настройка завершена.', 2: 'Настройка завершена с предупреждениями.',
                       1: 'Настройка завершена с ошибками. Подробности в журнале.'}[code]
             answer = self.preparation_answers.get('reboot')
-            if (answer is True and code in (0, 2)) or (answer is None and messagebox.askyesno(
+            if answer is True or (answer is None and messagebox.askyesno(
                     'Настройка завершена', f'{status}\n{self.preparation_elapsed.get()}.\n\nПерезагрузить компьютер сейчас?',
                     parent=self.root)):
                 self.reboot_now()
