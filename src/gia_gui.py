@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.22'
+APP_VERSION = '1.3.23'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -106,7 +106,7 @@ EXAM_CHOICES = {'9': 'ГИА-9', '11': 'ГИА-11', 'both': 'Оба экзаме
 SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
 STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
-                        'app-update', 'auto-printer', 'set-clock', 'station-install', 'cryptopro-install'}
+                        'app-update', 'auto-printer', 'test-print', 'set-clock', 'station-install', 'cryptopro-install'}
 
 
 def targeted_preparation_actions(mode, level):
@@ -315,7 +315,11 @@ def administrative(action, payload):
         print(printers.discovery_json(privileged=True))
     elif action == 'install':
         request = json.loads(payload)
-        printers.install(printers.Device(**request['device']), request['default'] is True)
+        queue = printers.install(printers.Device(**request['device']), request['default'] is True)
+        if request.get('test_page') is True:
+            print(printers.test_page(queue), flush=True)
+    elif action == 'test-print':
+        print(printers.test_page(payload), flush=True)
     elif action == 'auto-printer':
         return console.configure_printer()
     elif action == 'reboot':
@@ -1715,9 +1719,10 @@ def gui(target_user, backup_session=None):
             self.search = ttk.Button(controls, text='Обновить', command=self.refresh)
             self.search_admin = ttk.Button(controls, text='Полный поиск', command=lambda: self.refresh(True))
             self.add = ttk.Button(controls, text='Настроить принтер', command=self.add_printer)
+            self.printer_test = ttk.Button(controls, text='Пробная страница', command=self.print_selected_test_page)
             self.wiki = ttk.Button(controls, text='Открыть рецепт', command=self.open_recipe)
             native = ttk.Button(controls, text='Параметры печати', command=self.open_print_settings)
-            self.pack_action_rows(controls, (self.search, self.search_admin, self.add, self.wiki, native))
+            self.pack_action_rows(controls, (self.search, self.search_admin, self.add, self.printer_test, self.wiki, native))
 
         def build_scanners(self, tab):
             self.tabs.add(tab, text='Сканеры')
@@ -2258,6 +2263,7 @@ def gui(target_user, backup_session=None):
                                           else 'disabled')
             can_add = bool(device and not device.queue and not blocked)
             self.add.configure(state='normal' if can_add else 'disabled')
+            self.printer_test.configure(state='normal' if device and device.queue and not blocked else 'disabled')
             self.as_default.configure(state='normal' if can_add else 'disabled')
             profile = printers.recipe(device) if device else None
             if not device:
@@ -2904,27 +2910,22 @@ def gui(target_user, backup_session=None):
             text.insert('1.0', '\n'.join(lines))
             text.configure(state='disabled')
 
-        def refresh(self, privileged=False, offer=False):
-            def scan():
-                if not privileged:
-                    return printers.discover()
-                if backup_session:
-                    data = backup_session.request({'action': 'discover'})
-                else:
-                    args, env = admin_command('app', 'discover')
-                    result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                                            encoding='utf-8', errors='replace')
-                    if result.returncode:
-                        raise RuntimeError(result.stderr.strip() or 'Расширенный поиск не выполнен.')
-                    data = json.loads(result.stdout)
-                return [printers.Device(**row) for row in data['devices']], data['warnings']
+        def find_printers(self, privileged=False):
+            if not privileged:
+                return printers.discover()
+            if backup_session:
+                data = backup_session.request({'action': 'discover'})
+            else:
+                args, env = admin_command('app', 'discover')
+                result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                        encoding='utf-8', errors='replace')
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or 'Расширенный поиск не выполнен.')
+                data = json.loads(result.stdout)
+            return [printers.Device(**row) for row in data['devices']], data['warnings']
 
-            def done(result):
-                self.show_devices(result)
-                if offer and sum(not device.queue for device in self.devices) == 1:
-                    self.add_printer()
-
-            self.execute('Поиск принтеров…', scan, done)
+        def refresh(self, privileged=False):
+            self.execute('Поиск принтеров…', lambda: self.find_printers(privileged), self.show_devices)
 
         def show_devices(self, result):
             self.devices, warnings = result
@@ -3309,11 +3310,19 @@ def gui(target_user, backup_session=None):
         def finish_full_preparation(self, code):
             answers = self.preparation_answers
 
+            def choose_printer():
+                if self.busy or self.testing_environments or self.scanner_process:
+                    return
+                if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
+                    self.peripherals_dialog.destroy()
+                self.choose_preparation_printer(hardware_ready)
+
             def hardware_ready(printer_code=None):
                 show_printer = answers.get('printer') is not False and printer_code != 0
                 show_scanner = answers.get('scanner') is not False
                 if show_printer or show_scanner or (self.pending_network and 'network' not in answers):
-                    self.offer_peripherals(lambda: self.offer_restart(code), show_printer, show_scanner)
+                    self.offer_peripherals(lambda: self.offer_restart(code),
+                                           choose_printer if show_printer else None, show_scanner)
                     if answers.get('scanner') is True:
                         self.open_scanner()
                 elif self.pending_network:
@@ -3321,31 +3330,87 @@ def gui(target_user, backup_session=None):
                 else:
                     self.offer_restart(code)
 
-            if answers.get('printer') is True:
-                self.execute('Автоматическая настройка принтера…', lambda: self.stream('app', 'auto-printer'),
-                             hardware_ready)
+            if answers.get('printer') is not False:
+                choose_printer()
             else:
                 hardware_ready()
 
-        def offer_peripherals(self, on_close=None, show_printer=True, show_scanner=True):
+        def choose_preparation_printer(self, on_done):
+            def scan():
+                try:
+                    return self.find_printers(privileged=True)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    return [], [str(error)]
+
+            def show(result):
+                self.show_devices(result)
+                devices = [device for device in self.devices if device.queue or device.uri]
+                if not devices:
+                    self.append('Принтеры с доступной очередью или адресом CUPS не обнаружены.')
+                    on_done(2)
+                    return
+                dialog = tk.Toplevel(self.root)
+                dialog.title('Выбор принтера для ГИА')
+                dialog.transient(self.root)
+                panel = ttk.Frame(dialog, padding=14)
+                panel.pack(fill='both', expand=True)
+                ttk.Label(panel, text='Выберите принтер для настройки.').pack(anchor='w')
+                names = [f'{device.name} · {"USB" if device.usb else "Сеть"}'
+                         + (f' · {device.queue}' if device.queue else '') for device in devices]
+                select_printer = ttk.Combobox(panel, values=names, state='readonly', width=48)
+                select_printer.current(0)
+                select_printer.pack(fill='x', pady=(5, 8))
+                make_default = tk.BooleanVar(dialog, value=True)
+                test = tk.BooleanVar(dialog)
+                ttk.Checkbutton(panel, text='Назначить принтером по умолчанию', variable=make_default).pack(anchor='w')
+                ttk.Checkbutton(panel, text='Отправить пробную страницу после настройки', variable=test).pack(anchor='w', pady=4)
+                controls = ttk.Frame(panel)
+                controls.pack(fill='x', pady=(7, 0))
+
+                def skip():
+                    dialog.destroy()
+                    self.append('Настройка принтера пропущена.')
+                    on_done(0)
+
+                def configure():
+                    device = devices[select_printer.current()]
+                    send_test = test.get()
+                    payload = json.dumps({'device': asdict(device), 'default': make_default.get(), 'test_page': send_test})
+                    dialog.destroy()
+
+                    def done(code):
+                        if code:
+                            messagebox.showwarning('Настройка принтера', 'Настройка или пробная печать завершилась ошибкой. '
+                                                   'Подробности в журнале.', parent=self.root)
+                        elif send_test:
+                            messagebox.showinfo('Пробная страница', 'Задание отправлено в очередь CUPS. Проверьте печать, '
+                                                'затем нажмите «ОК», чтобы продолжить подготовку.', parent=self.root)
+                        on_done(2 if code else 0)
+
+                    self.execute('Настройка выбранного принтера…', lambda: self.stream('app', 'install', payload), done, True)
+
+                ttk.Button(controls, text='Пропустить', command=skip).pack(side='right')
+                ttk.Button(controls, text='Настроить', command=configure, style='Action.TButton').pack(side='right', padx=6)
+                dialog.protocol('WM_DELETE_WINDOW', skip)
+                dialog.bind('<Escape>', lambda _event: skip())
+                dialog.wait_visibility()
+                dialog.grab_set()
+
+            self.execute('Поиск принтеров для ГИА…', scan, show)
+
+        def offer_peripherals(self, on_close=None, choose_printer=None, show_scanner=True):
             dialog = self.peripherals_dialog = tk.Toplevel(self.root)
-            dialog.title('Настройка оборудования для ГИА' if show_printer or show_scanner else 'Завершение подготовки')
+            dialog.title('Настройка оборудования для ГИА' if choose_printer or show_scanner else 'Завершение подготовки')
             dialog.transient(self.root)
             panel = ttk.Frame(dialog, padding=14)
             panel.pack(fill='both', expand=True)
-            equipment = [name for show, name in ((show_printer, 'принтер'), (show_scanner, 'сканер')) if show]
+            equipment = [name for show, name in ((choose_printer, 'принтер'), (show_scanner, 'сканер')) if show]
             if equipment:
                 ttk.Label(panel, text=f'Подключите {" и ".join(equipment)} для экзамена.',
                           wraplength=420).pack(anchor='w', pady=(0, 9))
 
-            def printer():
-                if not self.busy and not self.testing_environments:
-                    self.tabs.select(self.printers_tab)
-                    self.refresh(offer=True)
-                    self.root.lift()
-
-            if show_printer:
-                ttk.Button(panel, text='Настроить принтер', command=printer).pack(fill='x', pady=3)
+            if choose_printer:
+                ttk.Button(panel, text='Повторить поиск принтеров', command=choose_printer).pack(fill='x', pady=3)
             if show_scanner:
                 ttk.Button(panel, text='Подготовить сканер для ГИА', command=self.open_scanner).pack(fill='x', pady=3)
             if self.pending_network:
@@ -3656,7 +3721,10 @@ def gui(target_user, backup_session=None):
                 prompt += '\n\nПринтер будет назначен системным по умолчанию.'
             if not messagebox.askokcancel('Настройка принтера', prompt, parent=self.root):
                 return
-            payload = json.dumps({'device': asdict(device), 'default': make_default}, ensure_ascii=False)
+            send_test = messagebox.askyesno('Пробная страница', 'Отправить пробную страницу после настройки?',
+                                             parent=self.root)
+            payload = json.dumps({'device': asdict(device), 'default': make_default, 'test_page': send_test},
+                                 ensure_ascii=False)
             previous_devices = list(self.devices)
 
             def install():
@@ -3671,11 +3739,26 @@ def gui(target_user, backup_session=None):
             def done(result):
                 self.default.set(False)
                 self.show_devices(result)
-                self.status.set('Настройка принтера завершена. Подробности в журнале.')
+                self.status.set('Пробная страница отправлена в очередь CUPS.' if send_test else
+                                'Настройка принтера завершена. Подробности в журнале.')
                 self.tabs.select(self.printers_tab)
                 self.check_readiness()
 
             self.execute('Настройка принтера…', install, done, True)
+
+        def print_selected_test_page(self):
+            device = self.selected()
+            if not device or not device.queue:
+                return
+
+            def done(code):
+                if code == 0:
+                    self.status.set('Пробная страница отправлена в очередь CUPS.')
+                else:
+                    self.action_done('Пробная печать', code, refresh_checks=False)
+
+            self.execute('Отправка пробной страницы…', lambda: self.stream('app', 'test-print', device.queue),
+                         done)
 
         def open_recipe(self):
             device = self.selected()
@@ -3734,7 +3817,7 @@ def main():
     modes.add_argument('--check-ides', action='store_true', help='выполнить тесты установленных сред программирования')
     modes.add_argument('--status', action='store_true', help='система, время, ядро, репозитории и готовность к экзаменам')
     modes.add_argument('--discover', action='store_true', help='вывести результат поиска принтеров в JSON')
-    modes.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'auto-printer', 'reboot', 'software-plan', 'software-install',
+    modes.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'auto-printer', 'test-print', 'reboot', 'software-plan', 'software-install',
                                             'backups', 'backup-session', 'network-restore', 'network-final',
                                             'sync-clock', 'set-clock', 'kernel-install', 'prepare', 'prepare-piped',
                                             'app-update', 'station-install', 'cryptopro-install'),

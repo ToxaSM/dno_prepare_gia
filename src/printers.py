@@ -10,6 +10,7 @@ import ipaddress
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 
@@ -374,7 +375,9 @@ def install(selected, make_default):
         device = resolve_selected(selected, devices)
         if device.queue:
             print(f'Очередь {device.queue} уже существует.', flush=True)
-            return
+            if make_default:
+                checked('lpadmin', '-d', device.queue)
+            return device.queue
         profile = recipe(device)
         if profile.packages and scheme(device.uri) not in IPP:
             missing = [pkg for pkg in profile.packages if command('rpm', '-q', pkg).returncode]
@@ -387,7 +390,7 @@ def install(selected, make_default):
                     print(f'Создана очередь {device.queue}.', flush=True)
                     if make_default:
                         checked('lpadmin', '-d', device.queue)
-                    return
+                    return device.queue
         if not device.uri:
             detail = ' '.join(warnings)
             raise RuntimeError(f'CUPS не предоставил адрес устройства. Переподключите его и выполните поиск. {detail}'.strip())
@@ -402,7 +405,9 @@ def install(selected, make_default):
         existing = next((name for name, uri in queues.items() if ids & uri_ids(uri)), '')
         if existing:
             print(f'Очередь {existing} уже существует.', flush=True)
-            return
+            if make_default:
+                checked('lpadmin', '-d', existing)
+            return existing
         base = re.sub('[^A-Za-z0-9_-]+', '_', device.name).strip('_-')[:70] or 'Printer'
         queue = base
         suffix = 2
@@ -419,6 +424,19 @@ def install(selected, make_default):
         if make_default:
             checked('lpadmin', '-d', queue)
             print(f'{queue} назначен системным принтером по умолчанию.', flush=True)
+        return queue
+
+
+def test_page(queue):
+    if not isinstance(queue, str) or queue not in queue_rows()[0]:
+        raise ValueError('Выберите постоянную очередь печати CUPS.')
+    standard = Path('/usr/share/cups/data/default-testpage.pdf')
+    if standard.is_file():
+        return checked('lp', '-d', queue, '-n', '1', '-t', 'DNO IT test page', '--', str(standard)).strip()
+    with tempfile.NamedTemporaryFile(suffix='.txt') as page:
+        page.write(b'DNO IT - Test page\n\nGIA workstation printer setup\n')
+        page.flush()
+        return checked('lp', '-d', queue, '-n', '1', '-t', 'DNO IT test page', '--', page.name).strip()
 
 
 def checked(*args, timeout=15):
