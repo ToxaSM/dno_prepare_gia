@@ -42,7 +42,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.19'
+APP_VERSION = '1.3.20'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -750,6 +750,8 @@ def gui(target_user, backup_session=None):
             self.startup_update_checked = False
             self.station_check_started = False
             self.station_dialog = None
+            self.station_notice = None
+            self.station_notice_timer = None
             self.license_startup_checked = False
             self.license_window = None
             self.license_state = {'installed': cryptopro_license.installed(), 'active': None, 'pending': False}
@@ -2284,9 +2286,9 @@ def gui(target_user, backup_session=None):
                     self.show_update_result(*values)
                     continue
                 if kind == 'station-versions':
-                    differences = values[0]
-                    if differences and not self.closing.is_set():
-                        self.show_station_versions(differences)
+                    self.station_notice = values[0]
+                    if self.station_notice_timer is None:
+                        self.show_pending_station_notice()
                     continue
                 if kind == 'app-update-installed':
                     self.show_installed_update(*values)
@@ -2320,10 +2322,25 @@ def gui(target_user, backup_session=None):
                 self.highlight_section()
 
         def recheck_station_versions(self):
+            self.station_notice = None
             if self.station_dialog is not None and self.station_dialog.winfo_exists():
                 self.station_dialog.destroy()
             self.station_check_started = False
             self.check_readiness()
+
+        def show_pending_station_notice(self):
+            self.station_notice_timer = None
+            if not self.station_notice or self.closing.is_set():
+                return
+            # Native Tk dialogs can own the grab without a Python widget.
+            if self.root.tk.call('grab', 'current', self.root):
+                self.station_notice_timer = self.root.after(150, self.show_pending_station_notice)
+                return
+            differences = self.station_notice
+            self.station_notice = None
+            if self.station_dialog is not None and self.station_dialog.winfo_exists():
+                self.station_dialog.destroy()
+            self.show_station_versions(differences)
 
         def show_station_versions(self, differences):
             dialog = self.station_dialog = tk.Toplevel(self.root)
