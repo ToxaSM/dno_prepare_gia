@@ -189,6 +189,9 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         history_path(user)
     defer_network = 'network-disable' in selected
     request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True}
+    request['system_backup'] = answers.get('system_backup', True)
+    if answers.get('keep_one_backup') is True:
+        request['keep_one_backup'] = True
     if autologin_user:
         request['autologin_user'] = autologin_user
     if scope:

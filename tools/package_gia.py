@@ -16,7 +16,7 @@ WHEEL = ('https://files.pythonhosted.org/packages/08/c3/'
          'tkinterdnd2-0.4.3-py3-none-any.whl')
 WHEEL_SHA256 = '8804f5d2e2a99713ec93e85384397fec6bf66fdf2065e3750938d55018971c4a'
 SOURCE = ('btrfs_backups.py', 'bug_report.py', 'console.py', 'cryptopro_license.py', 'dno-gia', 'DNO_Prepare_GIA_2026_9.sh', 'exam_software.py',
-          'gia-admin', 'gia_askpass.sh', 'gia_gui.py', 'ide_checks.py', 'license_dialog.py', 'printers.py',
+          'ext4_backups.py', 'gia-admin', 'gia_askpass.sh', 'gia_gui.py', 'ide_checks.py', 'license_dialog.py', 'printers.py',
           'preparation_profile.py', 'release_updates.py', 'scanner.py', 'setup_actions.py', 'startup_diagnostics.py',
           'station_versions.py', 'user_backups.py')
 TKDND = ('libtkdnd2.9.4.so', 'pkgIndex.tcl', 'tkdnd.tcl', 'tkdnd_compat.tcl', 'tkdnd_generic.tcl',

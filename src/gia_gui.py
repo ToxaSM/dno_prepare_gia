@@ -19,12 +19,14 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 
 import btrfs_backups
 import bug_report
 import console
 import cryptopro_license
+import ext4_backups
 import printers
 import scanner
 import exam_software
@@ -42,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.20'
+APP_VERSION = '1.3.21'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -177,6 +179,9 @@ def run_preparation(request):
         serial = cryptopro_license.parse_serial(serial)
     plan = [(step, PREPARATION_STEP_LABELS[step]) for step in ordered if step in selected]
     plan.sort(key=lambda item: (item[0] == 'network-disable', item[0] != 'exam-user'))
+    with_backup = request.get('system_backup', True)
+    if type(with_backup) is not bool:
+        raise ValueError('Укажите, нужно ли создавать системную копию.')
     total = len(plan) + 1
     defer_network = request.get('defer_network') is True and plan[-1][0] == 'network-disable'
     if defer_network:
@@ -190,15 +195,24 @@ def run_preparation(request):
         else:
             print(PREPARATION_PROGRESS + json.dumps([completed, total * scale, task], ensure_ascii=False), flush=True)
 
-    report(0, 'Создание резервной копии Btrfs (/ и /home)')
-    if not console_mode:
-        print('Создание резервной копии Btrfs (/ и /home)…', flush=True)
-    try:
-        copy_id = btrfs_backups.create_before_preparation()
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print(f'Подготовка остановлена до первого действия. Не удалось создать резервную копию: {error}', flush=True)
-        return 1
-    print(f'Создана резервная копия {copy_id}.', flush=True)
+    if with_backup:
+        report(0, 'Создание системной резервной копии')
+        try:
+            if btrfs_backups.mount_row('/')['fstype'] == 'ext4':
+                with printers.locked():
+                    estimate = ext4_backups.estimate()
+                    print(ext4_backups.estimate_message(estimate), flush=True)
+                    if estimate['large']:
+                        print('Для такого объёма рекомендуется хранить одну копию.', flush=True)
+                    copy_id = ext4_backups.create(request.get('keep_one_backup') is True)
+            else:
+                copy_id = btrfs_backups.create_before_preparation()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f'Подготовка остановлена до первого действия. Не удалось создать резервную копию: {error}', flush=True)
+            return 1
+        print(f'Создана резервная копия {copy_id}.', flush=True)
+    else:
+        print('Системная резервная копия пропущена по выбранным настройкам.', flush=True)
     errors = []
     warnings = []
     step_count = total - 1
@@ -280,6 +294,18 @@ def run_preparation(request):
     return 2 if warnings else 0
 
 
+def system_backup_request(request):
+    kind = btrfs_backups.mount_row('/')['fstype']
+    if request['action'] == 'system-backup-plan':
+        if kind == 'ext4':
+            try:
+                return {'kind': kind, **ext4_backups.estimate()}
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                return {'kind': kind, 'fits': False, 'problem': str(error)}
+        return {'kind': kind, 'fits': kind == 'btrfs'}
+    return ext4_backups.execute(request) if kind == 'ext4' else btrfs_backups.execute(request)
+
+
 def administrative(action, payload):
     if os.geteuid() != 0:
         raise RuntimeError('Для этой операции требуются права администратора.')
@@ -298,7 +324,7 @@ def administrative(action, payload):
     elif action in {'software-plan', 'software-install'}:
         return exam_software.run(payload, apply=action == 'software-install')
     elif action == 'backups':
-        print(json.dumps(btrfs_backups.execute(json.loads(payload)), ensure_ascii=False))
+        print(json.dumps(system_backup_request(json.loads(payload)), ensure_ascii=False))
     elif action == 'backup-session':
         return serve_backup_session()
     elif action == 'network-restore':
@@ -459,7 +485,7 @@ def serve_backup_session():
                     printers.checked('systemctl', 'reboot')
                 result = 0
             else:
-                result = btrfs_backups.execute(request)
+                result = system_backup_request(request)
             reply({'result': result})
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
             reply({'error': str(error)})
@@ -740,6 +766,8 @@ def gui(target_user, backup_session=None):
             self.preparation_lock = threading.Lock()
             self.completed_percent = 0
             self.stop_requested = False
+            self.preparation_started = None
+            self.preparation_timer = None
             self.scanner_process = None
             self.peripherals_dialog = None
             self.pending_network = None
@@ -776,6 +804,7 @@ def gui(target_user, backup_session=None):
             self.devices = []
             self.backup_rows = []
             self.backup_status = ''
+            self.backup_kind = None
             self.backup_problem = ''
             self.backup_audit = ''
             self.backups_requested = False
@@ -852,6 +881,7 @@ def gui(target_user, backup_session=None):
             self.status = tk.StringVar(value='Готово к работе')
             self.progress_percent = tk.StringVar()
             self.current_task = tk.StringVar()
+            self.preparation_elapsed = tk.StringVar()
             status_label = ttk.Label(footer, textvariable=self.status, style='Footer.TLabel')
             status_label.pack(fill='x')
             task_label = ttk.Label(footer, textvariable=self.current_task, style='Footer.TLabel')
@@ -865,7 +895,11 @@ def gui(target_user, backup_session=None):
             percent_label.grid_remove()
             self.stop_preparation = ttk.Button(progress_row, text='Остановить', command=self.request_preparation_stop,
                                                style='Footer.TButton')
-            self.stop_preparation.grid(row=0, column=2)
+            self.stop_preparation.grid(row=0, column=3)
+            elapsed_label = ttk.Label(progress_row, textvariable=self.preparation_elapsed, style='Footer.TLabel')
+            elapsed_label.grid(row=0, column=2, padx=(0, 10))
+            elapsed_label.grid_remove()
+            self.preparation_elapsed.trace_add('write', lambda *_: elapsed_label.grid())
 
             def show_task(*_):
                 if self.current_task.get():
@@ -1828,23 +1862,23 @@ def gui(target_user, backup_session=None):
             ttk.Label(tab, text='Резервные копии', style='Title.TLabel').pack(anchor='w', pady=(0, 10))
             self.backup_tabs = ttk.Notebook(tab)
             self.backup_tabs.pack(fill='both', expand=True)
-            tab = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
-            self.backup_tabs.add(tab, text='Снимки Btrfs')
+            tab = self.system_backup_tab = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
+            self.backup_tabs.add(tab, text='Системные копии')
             buttons = ttk.Frame(tab)
             buttons.pack(side='bottom', fill='x', pady=(7, 0))
             self.backup_refresh = ttk.Button(buttons, text='Обновить', command=lambda: self.backup_request('list'))
-            self.backup_create = ttk.Button(buttons, text='Создать копию', command=lambda: self.backup_request('create'),
+            self.backup_create = ttk.Button(buttons, text='Создать копию', command=self.create_system_backup,
                                             style='Action.TButton')
             self.backup_restore = ttk.Button(buttons, text='Восстановить…', command=self.confirm_restore)
             self.backup_delete = ttk.Button(buttons, text='Удалить…', command=self.confirm_backup_delete,
                                             style='Danger.TButton')
             self.pack_action_rows(buttons, (self.backup_refresh, self.backup_create, self.backup_restore, self.backup_delete))
-            description = ttk.Label(tab, text='Снимки системы (/) и домашнего раздела (/home)', style='Muted.TLabel')
+            description = ttk.Label(tab, text='Копии системы (/) и домашнего раздела (/home)', style='Muted.TLabel')
             description.pack(anchor='w', pady=(2, 8))
             tab.bind('<Configure>', lambda event: description.configure(wraplength=max(1, event.width - 6)))
             card = ttk.Frame(tab, padding=10, style='Card.TFrame')
             card.pack(fill='both', expand=True)
-            self.backup_summary = tk.StringVar(value='Обновите список, чтобы загрузить данные Btrfs.')
+            self.backup_summary = tk.StringVar(value='Обновите список, чтобы загрузить системные копии.')
             summary = ttk.Label(card, textvariable=self.backup_summary, style='CardMuted.TLabel')
             summary.pack(side='bottom', anchor='w', pady=(7, 0))
             card.bind('<Configure>', lambda event: summary.configure(wraplength=max(1, event.width - 20)))
@@ -1871,7 +1905,7 @@ def gui(target_user, backup_session=None):
                 narrow = event.width < 530
                 if narrow != compact:
                     compact = narrow
-                    texts = ('Btrfs', 'Рабочий стол', 'Конфигурации ГИА') if compact else captions
+                    texts = ('Система', 'Рабочий стол', 'Конфигурации ГИА') if compact else captions
                     for page, caption in zip(tabs, texts):
                         self.backup_tabs.tab(page, text=caption)
 
@@ -1968,24 +2002,65 @@ def gui(target_user, backup_session=None):
             row = self.backup_tree.selection()
             return next((item for item in self.backup_rows if row and item['id'] == row[0]), None)
 
+        def read_system_backups(self, action, **values):
+            request = {'action': action, **values}
+            if backup_session:
+                return backup_session.request(request)
+            args, env = admin_command('app', 'backups', json.dumps(request, ensure_ascii=False))
+            result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                    encoding='utf-8', errors='replace')
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or 'Операция с резервными копиями отменена.')
+            return json.loads(result.stdout)
+
+        def choose_system_backup(self, estimate, allow_skip, keep_one=None):
+            ext4 = estimate['kind'] == 'ext4'
+            detail = (estimate.get('problem') or (ext4_backups.estimate_message(estimate) if ext4 else
+                      'Сохранить снимки Btrfs системы (/) и /home?'))
+            if not estimate['fits']:
+                if 'problem' in estimate:
+                    message = detail
+                elif ext4:
+                    message = detail + '\n\nНедостаточно места для архива.'
+                else:
+                    message = 'Системная копия для этой разметки недоступна.'
+                if allow_skip and messagebox.askyesno('Системная копия', message + '\n\nПродолжить без системной копии?',
+                                                       parent=self.root):
+                    return {'system_backup': False}
+                if not allow_skip:
+                    messagebox.showwarning('Системная копия', message, parent=self.root)
+                return None
+            if allow_skip:
+                choice = messagebox.askyesnocancel('Системная копия', detail + '\n\nДа — создать копию. Нет — продолжить без неё.',
+                                                    parent=self.root)
+                if choice is not True:
+                    return {'system_backup': False} if choice is False else None
+            elif ext4 and not messagebox.askokcancel('Системная копия', detail + '\n\nСоздать файловый архив?',
+                                                       parent=self.root):
+                return None
+            if ext4 and estimate['large'] and keep_one is None:
+                keep_one = messagebox.askyesno('Хранение системных копий',
+                                               'Архив большой. Оставить только одну копию? Старые архивы будут удалены '
+                                               'после успешной проверки нового. Выберите «Нет», чтобы оставить все.',
+                                               parent=self.root)
+            return {'system_backup': True, 'keep_one_backup': ext4 and keep_one is True}
+
+        def create_system_backup(self):
+            def done(estimate):
+                choice = self.choose_system_backup(estimate, allow_skip=False)
+                if choice is not None:
+                    self.backup_request('create', keep_one_backup=choice['keep_one_backup'])
+
+            self.execute('Проверка места для системной копии…',
+                         lambda: self.read_system_backups('system-backup-plan'), done)
+
         def backup_request(self, action, **values):
             if self.busy:
                 return
             if action == 'list':
                 self.backups_requested = True
-            labels = {'list': 'Чтение резервных копий Btrfs…', 'create': 'Создание снимков / и /home…',
-                      'restore': 'Подготовка восстановления Btrfs…', 'delete': 'Удаление резервной копии Btrfs…'}
-            payload = json.dumps({'action': action, **values}, ensure_ascii=False)
-
-            def work():
-                if backup_session:
-                    return backup_session.request({'action': action, **values})
-                args, env = admin_command('app', 'backups', payload)
-                result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                                        encoding='utf-8', errors='replace')
-                if result.returncode:
-                    raise RuntimeError(result.stderr.strip() or 'Операция с резервными копиями отменена.')
-                return json.loads(result.stdout)
+            labels = {'list': 'Чтение системных копий…', 'create': 'Создание системной копии…',
+                      'restore': 'Подготовка восстановления Btrfs…', 'delete': 'Удаление системной копии…'}
 
             def done(data):
                 self.show_backups(data)
@@ -2000,10 +2075,14 @@ def gui(target_user, backup_session=None):
                 elif action == 'delete':
                     self.append('Резервная копия удалена.\n')
 
-            self.execute(labels[action], work, done)
+            self.execute(labels[action], lambda: self.read_system_backups(action, **values), done)
 
         def show_backups(self, data):
             self.backup_rows = data['copies']
+            self.backup_kind = data.get('kind', 'btrfs')
+            ext4 = self.backup_kind == 'ext4'
+            self.backup_tree.heading('volumes', text='Состав' if ext4 else 'Подтома')
+            self.backup_tree.heading('reason', text='Размер' if ext4 else 'Создание')
             self.backup_status = data['status']
             self.backup_problem = data['problem']
             self.backup_audit = data['audit']
@@ -2011,13 +2090,15 @@ def gui(target_user, backup_session=None):
             self.backup_tree.delete(*self.backup_tree.get_children())
             for item in self.backup_rows:
                 date = self.copy_date(item)
-                self.backup_tree.insert('', 'end', iid=item['id'], values=(date, '/ и /home', item['reason']))
+                self.backup_tree.insert('', 'end', iid=item['id'], values=(date, item.get('contents', '/ и /home'), item['reason']))
             if selected and self.backup_tree.exists(selected[0]):
                 self.backup_tree.selection_set(selected[0])
             details = {'restart': 'Восстановление подготовлено. Чтобы применить его, перезагрузите компьютер.',
                        'interrupted': 'Обнаружено прерванное восстановление. Сведения доступны в журнале Btrfs.'}
             report = details.get(self.backup_status) or self.backup_problem or (
                 f'Найдено резервных копий: {len(self.backup_rows)}.' if self.backup_rows else 'Резервных копий пока нет.')
+            if ext4:
+                report += ' Архивы ext4 восстанавливаются из среды восстановления.'
             self.backup_summary.set(report)
             self.status.set('Список резервных копий обновлён')
 
@@ -2164,6 +2245,7 @@ def gui(target_user, backup_session=None):
             self.backup_create.configure(state='normal' if can_change_backups else 'disabled')
             self.backup_delete.configure(state='normal' if can_change_backups and selected_backup else 'disabled')
             self.backup_restore.configure(state='normal' if can_change_backups and selected_backup and not self.backup_problem
+                                          and self.backup_kind != 'ext4'
                                           else 'disabled')
             for button in (self.crypto_archive_button, self.crypto_key_button):
                 button.configure(state='disabled' if preparing_blocked else 'normal')
@@ -2196,6 +2278,24 @@ def gui(target_user, backup_session=None):
                 log.insert('end', text)
                 log.see('end')
                 log.configure(state='disabled')
+
+        def update_preparation_timer(self, running=True):
+            seconds = int(time.monotonic() - self.preparation_started)
+            hours, remaining = divmod(seconds, 3600)
+            minutes, seconds = divmod(remaining, 60)
+            self.preparation_elapsed.set(f'Время {hours:02}:{minutes:02}:{seconds:02}')
+            if running:
+                self.preparation_timer = self.root.after(500, self.update_preparation_timer)
+
+        def finish_preparation_timer(self):
+            if self.preparation_started is None:
+                return
+            self.root.after_cancel(self.preparation_timer)
+            self.update_preparation_timer(running=False)
+            self.preparation_timer = None
+            self.preparation_started = None
+            duration = self.preparation_elapsed.get().split(' ', 1)[1]
+            self.append(f'Длительность подготовки — {duration}.')
 
         def append(self, line):
             for entry in line.strip('\n').splitlines():
@@ -2309,6 +2409,7 @@ def gui(target_user, backup_session=None):
                     self.progress.configure(mode='determinate', value=0)
                 self.preparing = False
                 if kind == 'error':
+                    self.finish_preparation_timer()
                     self.applying_network = False
                     self.status.set('Операция завершилась с ошибкой. Подробности в журнале.')
                     self.append(values[0] + '\n')
@@ -2996,7 +3097,7 @@ def gui(target_user, backup_session=None):
                 answers.setdefault('scanner', False)
             if automatic:
                 for key in preparation_profile.QUESTIONS:
-                    if key != 'autologin':
+                    if key not in ('autologin', 'system_backup', 'keep_one_backup'):
                         answers.setdefault(key, full or key not in ('printer', 'scanner', 'reboot'))
             if full:
                 rename = answers.get('rename')
@@ -3062,7 +3163,9 @@ def gui(target_user, backup_session=None):
             title = 'Полная подготовка' if full else 'Выбранные действия'
             if exam:
                 title = f'Полная подготовка к {EXAM_MODES[exam[0]]} · {EXAM_CHOICES[exam[1]]}'
-            prompt = 'Сначала будет создана резервная копия Btrfs системы и /home.'
+            prompt = 'Настройка компьютера к ГИА.'
+            if answers.get('system_backup') is False:
+                prompt += '\nСистемная резервная копия отключена в профиле.'
             if full:
                 prompt += f'\n\nПолная подготовка включает {len(selected)} действий. Их список есть в разделе «Ручная настройка».'
             else:
@@ -3108,11 +3211,13 @@ def gui(target_user, backup_session=None):
             prepare_hardware = full or (automatic and (answers.get('printer') or answers.get('scanner')))
             self.backups_requested = False
             if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
+                self.finish_preparation_timer()
                 self.peripherals_dialog.destroy()
 
             def done(code):
                 percent = self.completed_percent
                 if code == 3:
+                    self.finish_preparation_timer()
                     self.status.set(f'{title} — не удалось подготовить Examen. Подробности в журнале.')
                     return
                 if defer_network and code in (0, 1, 2) and 0 < percent < 100 and not self.stop_requested:
@@ -3129,11 +3234,49 @@ def gui(target_user, backup_session=None):
                         self.finish_full_preparation(code)
                     else:
                         self.offer_restart(code)
+                else:
+                    self.finish_preparation_timer()
 
-            def launch():
+            def begin():
+                self.finish_preparation_timer()
+                self.preparation_started = time.monotonic()
+                self.update_preparation_timer()
                 payload = json.dumps(request)
                 self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload),
                              done, True, determinate=True)
+
+            def launch():
+                requested = answers.get('system_backup')
+                if requested is False:
+                    request['system_backup'] = False
+                    begin()
+                    return
+
+                def planned(estimate):
+                    if automatic or requested is True:
+                        if 'problem' in estimate:
+                            self.append(estimate['problem'])
+                        elif estimate['kind'] == 'ext4':
+                            self.append(ext4_backups.estimate_message(estimate))
+                        if not estimate['fits'] and automatic:
+                            self.status.set('Недоступна системная копия. Подробности в журнале.')
+                            self.append('Подготовка отменена: системная копия недоступна.')
+                            messagebox.showwarning('Системная копия', 'Нельзя создать системную копию. Подробности в журнале.',
+                                                   parent=self.root)
+                            return
+                        if estimate['fits'] and (automatic or estimate['kind'] == 'btrfs'):
+                            choice = {'system_backup': True, 'keep_one_backup': answers.get('keep_one_backup') is True}
+                        else:
+                            choice = self.choose_system_backup(estimate, True, answers.get('keep_one_backup'))
+                    else:
+                        choice = self.choose_system_backup(estimate, True, answers.get('keep_one_backup'))
+                    if choice is None:
+                        self.status.set('Подготовка отменена.')
+                        return
+                    request.update(choice)
+                    begin()
+
+                self.execute('Проверка системной копии…', lambda: self.read_system_backups('system-backup-plan'), planned)
 
             def launch_with_crypto_source(state=None):
                 source = self.request_crypto_installer(state)
@@ -3225,6 +3368,7 @@ def gui(target_user, backup_session=None):
                 dialog.protocol('WM_DELETE_WINDOW', close)
 
         def cancel_final_network(self):
+            self.finish_preparation_timer()
             self.pending_network = None
             self.finalizing_network = False
             self.current_task.set('')
@@ -3538,11 +3682,13 @@ def gui(target_user, backup_session=None):
                 webbrowser.open('http://localhost:631')
 
         def offer_restart(self, code):
+            self.finish_preparation_timer()
             status = {0: 'Настройка завершена.', 2: 'Настройка завершена с предупреждениями.',
                       1: 'Настройка завершена с ошибками. Подробности в журнале.'}[code]
             answer = self.preparation_answers.get('reboot')
             if (answer is True and code in (0, 2)) or (answer is None and messagebox.askyesno(
-                    'Настройка завершена', f'{status}\n\nПерезагрузить компьютер сейчас?', parent=self.root)):
+                    'Настройка завершена', f'{status}\n{self.preparation_elapsed.get()}.\n\nПерезагрузить компьютер сейчас?',
+                    parent=self.root)):
                 self.reboot_now()
 
         def reboot_now(self):
