@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.23'
+APP_VERSION = '1.3.24'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -2098,14 +2098,28 @@ def gui(target_user, backup_session=None):
                 self.backup_tree.insert('', 'end', iid=item['id'], values=(date, item.get('contents', '/ и /home'), item['reason']))
             if selected and self.backup_tree.exists(selected[0]):
                 self.backup_tree.selection_set(selected[0])
+            self.update_backup_summary()
+            self.status.set('Список резервных копий обновлён')
+
+        def update_backup_summary(self):
             details = {'restart': 'Восстановление подготовлено. Чтобы применить его, перезагрузите компьютер.',
                        'interrupted': 'Обнаружено прерванное восстановление. Сведения доступны в журнале Btrfs.'}
-            report = details.get(self.backup_status) or self.backup_problem or (
-                f'Найдено резервных копий: {len(self.backup_rows)}.' if self.backup_rows else 'Резервных копий пока нет.')
-            if ext4:
-                report += ' Архивы ext4 восстанавливаются из среды восстановления.'
+            selected = self.selection_backup() or {}
+            report = details.get(self.backup_status)
+            if not report and selected:
+                problem = selected.get('restore_problem') or self.backup_problem
+                date = self.copy_date(selected)
+                if self.backup_kind == 'ext4':
+                    report = f'Копию от {date} можно восстановить из среды восстановления.'
+                elif problem:
+                    report = f'Копия от {date} недоступна для восстановления. {problem}'
+                elif selected.get('restore_kernel'):
+                    report = f'Копия от {date} прошла проверку совместимости с ядром {selected["restore_kernel"]}.'
+            if not report:
+                report = (self.backup_problem or (f'Найдено резервных копий: {len(self.backup_rows)}. '
+                                                 'Выберите копию, чтобы увидеть результат проверки.'
+                                                 if self.backup_rows else 'Резервных копий пока нет.'))
             self.backup_summary.set(report)
-            self.status.set('Список резервных копий обновлён')
 
         @staticmethod
         def copy_date(copy):
@@ -2113,7 +2127,7 @@ def gui(target_user, backup_session=None):
 
         def confirm_restore(self):
             copy = self.selection_backup()
-            if not copy:
+            if not copy or self.backup_problem or copy.get('restore_problem'):
                 return
             dialog = tk.Toplevel(self.root)
             dialog.title('Восстановить резервную копию')
@@ -2123,7 +2137,10 @@ def gui(target_user, backup_session=None):
             content = ttk.Frame(dialog, padding=20)
             content.pack(fill='both', expand=True)
             ttk.Label(content, text='Восстановление / и /home', style='Title.TLabel').pack(anchor='w')
-            ttk.Label(content, text=f'Будет использована копия от {self.copy_date(copy)}. Изменения вступят в силу после перезагрузки.\n\n'
+            kernel = copy.get('restore_kernel')
+            boot_message = f'Проверена совместимость с ядром {kernel}.\n' if kernel else ''
+            ttk.Label(content, text=f'Будет использована копия от {self.copy_date(copy)}. Изменения вступят в силу после перезагрузки.\n'
+                                   f'{boot_message}\n'
                                    'Создать резервную копию текущего состояния перед восстановлением?',
                       wraplength=565, justify='left', style='Muted.TLabel').pack(anchor='w', pady=(10, 16))
             buttons = ttk.Frame(content)
@@ -2131,7 +2148,8 @@ def gui(target_user, backup_session=None):
 
             def proceed(preserve):
                 dialog.destroy()
-                self.backup_request('restore', id=copy['id'], preserve=preserve)
+                check = {'expected_kernel': kernel} if kernel else {}
+                self.backup_request('restore', id=copy['id'], preserve=preserve, **check)
 
             primary = ttk.Button(buttons, text='Создать копию и восстановить', command=lambda: proceed(True), style='Action.TButton')
             primary.pack(side='left', padx=(0, 7))
@@ -2247,9 +2265,11 @@ def gui(target_user, backup_session=None):
             self.update_environment_actions()
             can_change_backups = not blocked and self.backup_status not in {'restart', 'interrupted'}
             selected_backup = self.selection_backup()
+            self.update_backup_summary()
             self.backup_create.configure(state='normal' if can_change_backups else 'disabled')
             self.backup_delete.configure(state='normal' if can_change_backups and selected_backup else 'disabled')
             self.backup_restore.configure(state='normal' if can_change_backups and selected_backup and not self.backup_problem
+                                          and not selected_backup.get('restore_problem')
                                           and self.backup_kind != 'ext4'
                                           else 'disabled')
             for button in (self.crypto_archive_button, self.crypto_key_button):

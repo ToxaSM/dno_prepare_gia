@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import subprocess
 import tempfile
 from uuid import uuid4
 
@@ -30,6 +32,7 @@ class Layout:
     boot_kernel: str = ''
     restore_problem: str = ''
     boot_initrd: str = ''
+    separate_boot_uuid: str = ''
 
 
 def mount_row(target):
@@ -60,6 +63,57 @@ def boot_layout(fstab, filesystem):
     return tuple(names)
 
 
+def separate_boot_files(boot, boot_uuid, filesystem, subvolume, kernel, initrd):
+    if not kernel or not initrd:
+        raise RuntimeError('На /boot не найдены образ текущего ядра и соответствующий initramfs.')
+    grub = boot / 'grub2'
+    config = (grub / 'grub.cfg').read_text(encoding='utf-8')
+    defaults = re.findall(r'^\s*set\s+default=([^\n]+)$', config, re.M)
+    defaults = [value.strip().strip('"\'') for value in defaults]
+    if '${next_entry}' in defaults or '${saved_entry}' in defaults:
+        env = printers.checked('grub2-editenv', str(grub / 'grubenv'), 'list')
+        variables = dict(row.split('=', 1) for row in env.splitlines() if '=' in row)
+        if variables.get('next_entry') or variables.get('prev_saved_entry'):
+            raise RuntimeError('В GRUB задана разовая загрузка. Проверку можно повторить после обычной загрузки.')
+        defaults = [variables.get('saved_entry', '') if value == '${saved_entry}' else value
+                    for value in defaults if value != '${next_entry}']
+    if len(set(defaults)) != 1 or not defaults[0]:
+        raise RuntimeError('Не удалось однозначно определить пункт GRUB по умолчанию.')
+    default = defaults[0]
+    entries = list(re.finditer(r'^(menuentry|submenu)\s+([^\n]+)\{\s*\n', config, re.M))
+    if default.isdecimal():
+        index = int(default)
+        selected = entries[index:index + 1]
+    else:
+        selected = []
+        for entry in entries:
+            fields = shlex.split(entry[2])
+            identifiers = (fields[index + 1] for index, field in enumerate(fields[:-1])
+                           if field in ('--id', '$menuentry_id_option', '${menuentry_id_option}'))
+            if fields and (default == fields[0] or default in identifiers):
+                selected.append(entry)
+    if len(selected) != 1 or selected[0][1] != 'menuentry':
+        raise RuntimeError('Пункт GRUB по умолчанию не удалось проверить.')
+    body, end, _ = config[selected[0].end():].partition('\n}\n')
+    linux = re.findall(r'^\s*linux(?:efi|16)?\s+([^\n]+)', body, re.M)
+    ramdisk = re.findall(r'^\s*initrd(?:efi|16)?\s+([^\n]+)', body, re.M)
+    if not end or len(linux) != 1 or len(ramdisk) != 1:
+        raise RuntimeError('В пункте GRUB по умолчанию не определены ядро и initramfs.')
+    image, *arguments = shlex.split(linux[0])
+    flags = [value for value in arguments if value.startswith('rootflags=')]
+    roots = [value.lower() for value in arguments if value.startswith('root=')]
+    settings = mount_options(flags[0].split('=', 1)[1]) if len(flags) == 1 else {}
+    search = re.findall(r'^\s*search\s+([^\n]+)', body, re.M)
+    if (image != '/' + kernel or shlex.split(ramdisk[0]) != ['/' + initrd]
+            or roots != ['root=uuid=' + filesystem] or settings.get('subvol', '').lstrip('/') != subvolume
+            or 'subvolid' in settings or not search
+            or any(not {'--fs-uuid', '--set=root', boot_uuid}.issubset(shlex.split(row)) for row in search)):
+        raise RuntimeError('Пункт GRUB по умолчанию должен загружать текущее ядро с /boot и выбирать правильный подтом Btrfs.')
+    for name in (kernel, initrd):
+        if not safe_file(boot, name, location='на разделе /boot').stat().st_size:
+            raise RuntimeError(f'На разделе /boot файл {name} пуст.')
+
+
 def system_layout():
     roots = [mount_row(path) for path in ('/', '/home')]
     filesystem = roots[0].get('uuid') or ''
@@ -71,15 +125,29 @@ def system_layout():
     args = dict(item.split('=', 1) for item in Path('/proc/cmdline').read_text(encoding='utf-8').split() if '=' in item)
     flags = mount_options(args.get('rootflags', ''))
     kernel = Path(args.get('BOOT_IMAGE', '')).name
-    release = kernel.partition('vmlinuz-')[2]
+    release = kernel.removeprefix('vmlinuz-') if kernel.startswith('vmlinuz-') else ''
     initrd = next((name for name in (f'initrd-{release}.img', f'initramfs-{release}.img')
                    if release and Path('/boot', name).is_file()), '')
     problem = ''
+    boot_uuid = ''
     if flags.get('subvol', '').lstrip('/') != names[0] or 'subvolid' in flags or args.get('root', '').lower() != ('UUID=' + filesystem).lower():
         problem = 'Загрузчик должен выбирать корневой подтом по имени и UUID файловой системы.'
-    elif mount_row('/boot')['target'] != '/' or not kernel.startswith('vmlinuz-') or not initrd:
-        problem = 'Проверка загрузки требует /boot внутри корневого подтома, образ ядра и соответствующий initrd.'
-    return Layout(filesystem, names, mounted, kernel, problem, initrd)
+    else:
+        boot = mount_row('/boot')
+        if boot['target'] == '/' and (not release or not initrd):
+            problem = 'Для проверки загрузки нужны образ ядра и соответствующий initramfs.'
+        elif boot['target'] != '/':
+            boot_uuid = boot.get('uuid') or ''
+            if boot['target'] != '/boot' or boot['fstype'] != 'ext4' or not FS_UUID.fullmatch(boot_uuid):
+                problem = 'Не удалось проверить отдельный раздел /boot. Поддерживается /boot на ext4 с UUID.'
+            elif release != os.uname().release:
+                problem = 'Образ ядра в параметрах загрузки не соответствует запущенному ядру.'
+            else:
+                try:
+                    separate_boot_files(Path('/boot'), boot_uuid, filesystem, names[0], kernel, initrd)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    problem = f'Проверка отдельного /boot: {error}'
+    return Layout(filesystem, names, mounted, kernel, problem, initrd, boot_uuid)
 
 
 @contextmanager
@@ -241,7 +309,16 @@ class Store:
             with self.audit_log.open('rb') as file:
                 file.seek(max(0, self.audit_log.stat().st_size - 120000))
                 audit = file.read().decode('utf-8', errors='replace')
-        return {'copies': [copy.row() for copy in self.history()], 'status': stage,
+        rows = []
+        for copy in self.history():
+            row = copy.row()
+            if not self.layout.restore_problem:
+                try:
+                    row['restore_kernel'] = self.check_restore_copy(copy)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    row['restore_problem'] = str(error)
+            rows.append(row)
+        return {'copies': rows, 'status': stage,
                 'problem': self.layout.restore_problem, 'audit': audit}
 
     def validate_active(self):
@@ -326,20 +403,41 @@ class Store:
         self.audit(f'Удалена резервная копия {key}.')
         btrfs('filesystem', 'sync', self.top)
 
-    def restore(self, key, preserve):
-        self.initialize()
-        self.validate_active()
-        self.check_nested()
+    def check_restore_copy(self, copy):
         if self.layout.restore_problem:
             raise RuntimeError(self.layout.restore_problem)
-        copy = self.get_copy(key)
+        if not all(read_only(path) for path in copy.paths):
+            raise RuntimeError('Для восстановления нужна полная копия из двух снимков только для чтения.')
         root = copy.paths[0]
         fstab = safe_file(root, 'etc/fstab').read_text(encoding='utf-8')
         if boot_layout(fstab, self.layout.uuid) != self.layout.names:
             raise RuntimeError('В снимке корня задана другая схема подтомов в fstab.')
+        release = self.layout.boot_kernel.partition('vmlinuz-')[2]
+        if self.layout.separate_boot_uuid:
+            boot_rows = [line.split() for line in fstab.splitlines() if not line.lstrip().startswith('#')]
+            boot_rows = [row for row in boot_rows if len(row) >= 4 and row[1] == '/boot']
+            expected = ('uuid=' + self.layout.separate_boot_uuid, '/boot', 'ext4')
+            if len(boot_rows) != 1 or tuple(part.lower() for part in boot_rows[0][:3]) != expected:
+                raise RuntimeError('В fstab снимка указан другой раздел /boot.')
+            for prefix in ('lib/modules', 'usr/lib/modules'):
+                modules = (root / prefix / release).resolve()
+                if (root.resolve() in modules.parents and (modules / 'kernel').is_dir()
+                        and (modules / 'modules.dep').is_file() and (modules / 'modules.dep').stat().st_size):
+                    return release
+            raise RuntimeError(f'В снимке отсутствуют модули для ядра {release}, выбранного в GRUB по умолчанию.')
         for name in (self.layout.boot_kernel, self.layout.boot_initrd):
             if name:
                 safe_file(root, 'boot/' + name)
+        return release
+
+    def restore(self, key, preserve, expected_kernel=None):
+        copy = self.get_copy(key)
+        release = self.check_restore_copy(copy)
+        if expected_kernel is not None and release != expected_kernel:
+            raise RuntimeError('Параметры загрузки изменились. Обновите список копий и повторите проверку.')
+        self.initialize()
+        self.validate_active()
+        self.check_nested()
         if preserve:
             self.create('Перед восстановлением')
 
@@ -376,10 +474,10 @@ class Store:
         btrfs('filesystem', 'sync', self.top)
 
 
-def safe_file(root, name):
+def safe_file(root, name, location='в снимке корня'):
     path = (root / name).resolve()
     if root.resolve() not in path.parents or not path.is_file():
-        raise RuntimeError(f'В снимке корня отсутствует файл {name}, нужный для загрузки.')
+        raise RuntimeError(f'Файл {name}, нужный для загрузки, отсутствует {location}.')
     return path
 
 
@@ -397,7 +495,7 @@ def execute(request):
                 elif action == 'delete':
                     store.delete(request['id'])
                 elif action == 'restore':
-                    store.restore(request['id'], request.get('preserve') is True)
+                    store.restore(request['id'], request.get('preserve') is True, request.get('expected_kernel'))
                 return store.state()
             except (OSError, RuntimeError, ValueError) as error:
                 if action != 'list' and store.base.is_dir():
