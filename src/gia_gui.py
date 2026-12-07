@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.24'
+APP_VERSION = '1.3.28'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -1195,19 +1195,39 @@ def gui(target_user, backup_session=None):
                     self.append(f'Проверка обновлений: {error}')
                 return
             self.update_feedback.set(f'Доступна версия {release.version}.')
-            if self.busy or self.testing_environments or self.finalizing_network or self.pending_network:
-                if automatic:
-                    self.show_about()
+            occupied = self.busy or self.testing_environments or self.finalizing_network or self.pending_network
+            if automatic and (occupied or self.root.tk.call('grab', 'current', self.root)):
+                self.update_check_running = True
+                self.root.after(500, lambda: self.show_update_result(True, release, ''))
+                return
+            if occupied:
                 self.update_feedback.set(f'Доступна версия {release.version}. Повторите проверку после завершения операции.')
                 return
-            if HERE != SYSTEM_INSTALL:
-                if messagebox.askyesno('Доступно обновление',
-                                       f'Доступна версия {release.version}. Открыть страницу загрузки?', parent=dialog):
-                    webbrowser.open(f'{release_updates.REPOSITORY_URL}/releases/latest')
+            prompt = tk.Toplevel(dialog)
+            prompt.title('Доступно обновление')
+            prompt.transient(dialog)
+            box = ttk.Frame(prompt, padding=16)
+            box.pack(fill='both', expand=True)
+            detail = ('Настройки и резервные копии сохранятся.' if HERE == SYSTEM_INSTALL
+                      else 'Откроется страница загрузки.')
+            ttk.Label(box, text=f'Ваша версия {APP_VERSION} устарела. Обновите программу до версии {release.version}.\n{detail}',
+                      wraplength=420, justify='left').pack(anchor='w', pady=(0, 12))
+            accepted = False
+
+            def accept():
+                nonlocal accepted
+                accepted = True
+                prompt.destroy()
+
+            ttk.Button(box, text='Позже', command=prompt.destroy).pack(side='right')
+            ttk.Button(box, text='Обновить', command=accept, style='Action.TButton').pack(side='right', padx=6)
+            prompt.bind('<Escape>', lambda _event: prompt.destroy())
+            prompt.grab_set()
+            self.root.wait_window(prompt)
+            if not accepted:
                 return
-            if not messagebox.askyesno('Доступно обновление',
-                                       f'Установить версию {release.version}? Настройки и резервные копии сохранятся.',
-                                       parent=dialog):
+            if HERE != SYSTEM_INSTALL:
+                webbrowser.open(f'{release_updates.REPOSITORY_URL}/releases/latest')
                 return
 
             def done(code):
@@ -1721,7 +1741,7 @@ def gui(target_user, backup_session=None):
             self.add = ttk.Button(controls, text='Настроить принтер', command=self.add_printer)
             self.printer_test = ttk.Button(controls, text='Пробная страница', command=self.print_selected_test_page)
             self.wiki = ttk.Button(controls, text='Открыть рецепт', command=self.open_recipe)
-            native = ttk.Button(controls, text='Параметры печати', command=self.open_print_settings)
+            native = ttk.Button(controls, text='Ручная настройка принтера', command=self.open_print_settings)
             self.pack_action_rows(controls, (self.search, self.search_admin, self.add, self.printer_test, self.wiki, native))
 
         def build_scanners(self, tab):
@@ -2290,6 +2310,8 @@ def gui(target_user, backup_session=None):
                 detail = ''
             elif device.queue:
                 detail = f'Очередь {device.queue} уже настроена.'
+            elif printers.m402dne(device):
+                detail = profile.note
             elif printers.scheme(device.uri) in printers.IPP:
                 detail = 'Рекомендуется IPP Everywhere. CUPS создаст постоянную очередь печати.'
             else:
@@ -3363,34 +3385,66 @@ def gui(target_user, backup_session=None):
                     return [], [str(error)]
 
             def show(result):
-                self.show_devices(result)
-                devices = [device for device in self.devices if device.queue or device.uri]
-                if not devices:
-                    self.append('Принтеры с доступной очередью или адресом CUPS не обнаружены.')
-                    on_done(2)
-                    return
+                devices = []
+                refreshing = False
                 dialog = tk.Toplevel(self.root)
                 dialog.title('Выбор принтера для ГИА')
                 dialog.transient(self.root)
                 panel = ttk.Frame(dialog, padding=14)
                 panel.pack(fill='both', expand=True)
-                ttk.Label(panel, text='Выберите принтер для настройки.').pack(anchor='w')
-                names = [f'{device.name} · {"USB" if device.usb else "Сеть"}'
-                         + (f' · {device.queue}' if device.queue else '') for device in devices]
-                select_printer = ttk.Combobox(panel, values=names, state='readonly', width=48)
-                select_printer.current(0)
+                hint = tk.StringVar(dialog)
+                ttk.Label(panel, textvariable=hint).pack(anchor='w')
+                select_printer = ttk.Combobox(panel, state='readonly', width=48)
                 select_printer.pack(fill='x', pady=(5, 8))
                 make_default = tk.BooleanVar(dialog, value=True)
                 test = tk.BooleanVar(dialog)
                 ttk.Checkbutton(panel, text='Назначить принтером по умолчанию', variable=make_default).pack(anchor='w')
                 ttk.Checkbutton(panel, text='Отправить пробную страницу после настройки', variable=test).pack(anchor='w', pady=4)
+                ttk.Button(panel, text='Ручная настройка принтера',
+                           command=lambda: self.open_print_settings(dialog)).pack(anchor='w', pady=(3, 0))
                 controls = ttk.Frame(panel)
                 controls.pack(fill='x', pady=(7, 0))
 
                 def skip():
                     dialog.destroy()
                     self.append('Настройка принтера пропущена.')
-                    on_done(0)
+                    if not refreshing:
+                        on_done(0)
+
+                def populate(found):
+                    nonlocal refreshing
+                    refreshing = False
+                    if not dialog.winfo_exists():
+                        on_done(0)
+                        return
+                    index = select_printer.current()
+                    previous = devices[index] if 0 <= index < len(devices) else None
+                    self.show_devices(found)
+                    devices[:] = [device for device in self.devices if device.queue or device.uri]
+                    names = [f'{device.name} · {"USB" if device.usb else "Сеть"}'
+                             + (f' · {device.queue}' if device.queue else '') for device in devices]
+                    select_printer.configure(values=names, state='readonly' if names else 'disabled')
+                    if devices:
+                        index = next((i for i, device in enumerate(devices) if previous and
+                                      ((device.uri and device.uri == previous.uri) or
+                                       (device.queue and device.queue == previous.queue))), 0)
+                        select_printer.current(index)
+                    else:
+                        select_printer.set('')
+                    hint.set('Выберите принтер для настройки.' if devices else
+                             'Принтеры не найдены. Подключите принтер и обновите список.')
+                    apply_button.configure(state='normal' if devices else 'disabled')
+                    refresh_button.configure(state='normal')
+
+                def refresh():
+                    nonlocal refreshing
+                    if self.busy or refreshing:
+                        return
+                    refreshing = True
+                    hint.set('Идёт поиск принтеров…')
+                    for widget in (select_printer, apply_button, refresh_button):
+                        widget.configure(state='disabled')
+                    self.execute('Поиск принтеров для ГИА…', scan, populate)
 
                 def configure():
                     device = devices[select_printer.current()]
@@ -3410,7 +3464,11 @@ def gui(target_user, backup_session=None):
                     self.execute('Настройка выбранного принтера…', lambda: self.stream('app', 'install', payload), done, True)
 
                 ttk.Button(controls, text='Пропустить', command=skip).pack(side='right')
-                ttk.Button(controls, text='Настроить', command=configure, style='Action.TButton').pack(side='right', padx=6)
+                apply_button = ttk.Button(controls, text='Настроить', command=configure, style='Action.TButton')
+                apply_button.pack(side='right', padx=6)
+                refresh_button = ttk.Button(controls, text='Обновить список принтеров', command=refresh)
+                refresh_button.pack(side='left')
+                populate(result)
                 dialog.protocol('WM_DELETE_WINDOW', skip)
                 dialog.bind('<Escape>', lambda _event: skip())
                 dialog.wait_visibility()
@@ -3784,12 +3842,14 @@ def gui(target_user, backup_session=None):
             device = self.selected()
             webbrowser.open(printers.recipe(device).url if device else printers.CATEGORY)
 
-        def open_print_settings(self):
-            tool = shutil.which('system-config-printer')
-            if tool:
-                subprocess.Popen([tool], start_new_session=True)
-            else:
-                webbrowser.open('http://localhost:631')
+        def open_print_settings(self, parent=None):
+            try:
+                subprocess.Popen(['/usr/bin/kcmshell5', 'kcm_printer_manager'],
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError as error:
+                messagebox.showerror('Ручная настройка принтера',
+                                     f'Не удалось открыть настройки принтеров KDE.\n{error}',
+                                     parent=parent or self.root)
 
         def offer_restart(self, code):
             self.finish_preparation_timer()

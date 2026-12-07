@@ -244,9 +244,16 @@ apply_user_config() {
         writer=$(command -v kwriteconfig6 || command -v kwriteconfig5) || return
         [[ $writer != */kwriteconfig6 ]] || kded_config=kded6rc
         "$writer" --file "$kded_config" --group Module-device_automounter --key autoload true || return
-        for key in AutomountEnabled AutomountOnLogin AutomountOnPlugin; do
+        # KDE keeps the list of previously mounted devices separately for each user.
+        for key in AutomountEnabled AutomountOnLogin AutomountOnPlugin AutomountUnknownDevices; do
             "$writer" --file kded_device_automounterrc --group General --key "$key" true || return
         done
+        local user_bus="/run/user/$(id -u)/bus"
+        if [[ -S $user_bus ]]; then
+            busctl --address="unix:path=$user_bus" --timeout=5s call "org.kde.${kded_config%rc}" /kded \
+                "org.kde.${kded_config%rc}" loadModule s device_automounter >/dev/null || \
+                echo 'Настройки сохранены. Для запуска автомонтирования войдите в KDE заново.'
+        fi
     fi
 
     if [[ $backup == true ]]; then

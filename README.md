@@ -13,7 +13,7 @@
 Скачайте RPM для МОС12 x86_64 со страницы [релизов](https://github.com/ToxaSM/dno_prepare_gia/releases/latest). Установите его через DNF из папки загрузки.
 
 ```bash
-sudo dnf install ./dno-gia-1.3.24-1.x86_64.rpm
+sudo dnf install ./dno-gia-1.3.28-1.x86_64.rpm
 ```
 
 Программа появится в меню **Утилиты**. При запуске она запрашивает права администратора через Polkit. Установщик добавляет `setup-gia-9` и `mos-scanner-prepare` из подключённых репозиториев. Для интерфейса нужны Python с Tkinter и модуль `python3-rpm`.
@@ -129,3 +129,5 @@ dno-gia status
 | VS Code | `code` запускает задачу `GIA check` из `.vscode/tasks.json`. Она собирает и выполняет C++ через `g++` и C# через `dotnet`. Проверяются отдельные файлы результата. |
 | Расширения VS Code | `rpm -ql vscode-exam-extensions` сверяет наличие манифестов `package.json` расширений C# и C/C++. |
 | Eclipse | `eclipse` открывает рабочее окно. JAR компилятора Eclipse JDT под Java 11 собирает исходник, `java` исполняет полученный класс. |
+
+[История изменений по версиям](docs/history.md)

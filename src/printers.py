@@ -50,6 +50,9 @@ class Recipe:
 
 def recipe(device):
     model = compact(device.model + ' ' + device.name)
+    if m402dne(device):
+        return Recipe(WIKI + 'Категория:HP', note='Подключите принтер по USB. Драйвер — Generic PostScript Printer.',
+                      driver_hint='genericpostscript')
     if 'brother' in model:
         packages = ('printer-driver-brlaser', 'mupdf') if 'hl5240' in model else ('printer-driver-brlaser',)
         return Recipe(WIKI + 'Brother', packages, 'Для USB используется драйвер для конкретной модели из CUPS.')
@@ -84,6 +87,16 @@ def recipe(device):
 
 def compact(value):
     return re.sub(r'[\W_]+', '', value.casefold())
+
+
+def m402dne(device):
+    identification = ' '.join((device.model, device.name, device.device_id, unquote(device.uri)))
+    return bool(re.search(r'm402[ _-]*dne(?![a-z0-9])', identification, re.I))
+
+
+def usb_address(device):
+    addresses = [device.uri, *device.aliases]
+    return next((uri for prefix in ('usb://', 'hp:/usb/') for uri in addresses if uri.lower().startswith(prefix)), '')
 
 
 def command(*args, timeout=15):
@@ -268,6 +281,8 @@ def merge_devices(devices):
         for alias in [device, *same[1:]]:
             if alias is primary:
                 continue
+            if m402dne(alias) and not m402dne(primary):
+                primary.model = 'HP LaserJet Pro M402dne'
             primary.aliases.extend([alias.uri, *alias.aliases])
             primary.device_id = primary.device_id or alias.device_id
             primary.serial = primary.serial or alias.serial
@@ -302,6 +317,12 @@ def discover(privileged=False):
             matches[0].serial = matches[0].serial or usb.serial
         elif not matches:
             devices.append(usb)
+    for device in devices:
+        if m402dne(device):
+            address = usb_address(device)
+            if address and address != device.uri:
+                device.aliases = [uri for uri in [device.uri, *device.aliases] if uri and uri != address]
+                device.uri = address
     mark_configured(devices)
     return devices, warnings
 
@@ -310,7 +331,8 @@ def mark_configured(devices):
     queues, _ = queue_rows()
     for device in devices:
         ids = identities(device)
-        device.queue = next((name for name, uri in queues.items() if ids & uri_ids(uri)), '')
+        device.queue = next((name for name, uri in queues.items() if ids & uri_ids(uri)
+                             and (not m402dne(device) or uri.lower().startswith(('usb://', 'hp:/usb/')))), '')
 
 
 def drivers():
@@ -321,6 +343,12 @@ def drivers():
 
 
 def choose_driver(device, available):
+    if m402dne(device):
+        if not usb_address(device):
+            return ''
+        preferred = 'drv:///sample.drv/generic.ppd'
+        return next((name for name, _ in available if name == preferred),
+                    next((name for name, title in available if title.casefold() == 'generic postscript printer'), ''))
     if scheme(device.uri) in IPP:
         return 'everywhere'
     profile = recipe(device)
@@ -373,6 +401,11 @@ def install(selected, make_default):
     with locked():
         devices, warnings = discover(privileged=True)
         device = resolve_selected(selected, devices)
+        if m402dne(selected) or m402dne(device):
+            device.model = 'HP LaserJet Pro M402dne'
+            device.uri = usb_address(device)
+            if not device.uri:
+                raise RuntimeError('Для HP LaserJet Pro M402dne нужен USB-адрес CUPS. Подключите USB-кабель и повторите поиск.')
         if device.queue:
             print(f'Очередь {device.queue} уже существует.', flush=True)
             if make_default:
@@ -402,7 +435,8 @@ def install(selected, make_default):
             raise RuntimeError('Совместимый драйвер не найден. Откройте рецепт или выберите драйвер в параметрах печати.')
         queues, occupied = queue_rows()
         ids = identities(device)
-        existing = next((name for name, uri in queues.items() if ids & uri_ids(uri)), '')
+        existing = next((name for name, uri in queues.items() if ids & uri_ids(uri)
+                         and (not m402dne(device) or uri.lower().startswith(('usb://', 'hp:/usb/')))), '')
         if existing:
             print(f'Очередь {existing} уже существует.', flush=True)
             if make_default:
