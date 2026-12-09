@@ -34,10 +34,10 @@ class Profile:
     actions: tuple = ()
     answers: dict = field(default_factory=dict)
     password_hash: str = field(default=None, repr=False)
-    crypto_serial: str = field(default=None, repr=False)
     mode: str = None
     crypto_installer_url: str = field(default=None, repr=False)
     autologin_user: str = None
+    exam_scope: str = None
 
 
 class HTTPSRedirect(HTTPRedirectHandler):
@@ -82,11 +82,6 @@ def read(source):
     password = value.get('examen_password_hash')
     if password is not None and not setup_actions.valid_exam_password_hash(password):
         raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
-    serial = value.get('cryptopro_serial')
-    if serial is not None:
-        if not isinstance(serial, str):
-            raise ValueError('Ключ КриптоПро в профиле должен быть строкой.')
-        serial = cryptopro_license.parse_serial(serial)
     mode = value.get('mode')
     if mode not in (None, 'full', 'manual'):
         raise ValueError('Неизвестный режим профиля подготовки.')
@@ -96,7 +91,12 @@ def read(source):
     autologin = value.get('autologin_user')
     if autologin is not None:
         autologin = setup_actions.autologin_name(autologin)
-    return Profile(tuple(dict.fromkeys(actions)), answers, password, serial, mode, installer, autologin)
+    scope = value.get('exam_scope')
+    if scope is not None and (mode == 'manual' or scope not in (
+            'written-9', 'written-11', 'written-both', 'computer-9', 'computer-11', 'computer-both')):
+        raise ValueError('Неизвестный вид экзамена в профиле полной подготовки.')
+    return Profile(tuple(dict.fromkeys(actions)), answers, password, mode=mode,
+                   crypto_installer_url=installer, autologin_user=autologin, exam_scope=scope)
 
 
 def write(path, profile):
@@ -104,14 +104,14 @@ def write(path, profile):
     data = {'version': 1, 'actions': list(profile.actions)}
     if profile.mode:
         data['mode'] = profile.mode
+    if profile.exam_scope:
+        data['exam_scope'] = profile.exam_scope
     if profile.answers:
         data['answers'] = profile.answers
     if profile.password_hash:
         data['examen_password_hash'] = profile.password_hash
     if profile.crypto_installer_url:
         data['cryptopro_installer_url'] = cryptopro_license.installer_url(profile.crypto_installer_url)
-    if profile.crypto_serial:
-        data['cryptopro_serial'] = profile.crypto_serial
     if profile.autologin_user is not None:
         data['autologin_user'] = setup_actions.autologin_name(profile.autologin_user)
     temporary = None

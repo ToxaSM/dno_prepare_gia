@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import cryptopro_license
+import exam_software
 import ide_checks
 import preparation_profile
 import printers
@@ -36,8 +37,13 @@ def configure_printer():
 
 
 def environment_versions(satisfied, installed):
-    return {name: tuple(sorted(package.spec() for key in names for package in installed.get(key, [])))
-            for name, names in diagnostics.TEST_PACKAGES.items() if all(key in satisfied for key in names)}
+    versions = {name: tuple(sorted(package.spec() for key in names for package in installed.get(key, [])))
+                for name, names in diagnostics.TEST_PACKAGES.items() if all(key in satisfied for key in names)}
+    if 'Eclipse' in versions:
+        archive = exam_software.eclipse_archive_directory()
+        if archive is not None:
+            versions['Eclipse'] += (archive.name,)
+    return versions
 
 
 def history_path(user=None):
@@ -129,12 +135,14 @@ def show_readiness(user=None, *, system=False, exams=None):
     return 0 if system or (crypto_ready and all(state is True for checks in results.values() for state, _ in checks.checks)) else 1
 
 
-def prepare(args, run_preparation, action_names, conditional, choose_user, *, scope=None):
+def prepare(args, run_preparation, action_names, conditional, choose_user, *, scope=None, scope_actions=None):
     if os.geteuid() != 0:
         raise RuntimeError('Запустите консольную подготовку через sudo.')
     full = args.full is not None
     source = args.full if full else args.manual
     profile = preparation_profile.read(source) if source else preparation_profile.Profile()
+    if full and scope is None and profile.exam_scope and scope_actions:
+        scope = profile.exam_scope, scope_actions(*profile.exam_scope.split('-', 1))
     unknown = set(profile.actions) - set(action_names)
     if unknown:
         raise ValueError('Профиль содержит неизвестные действия подготовки.')
@@ -198,8 +206,6 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         request['exam_scope'] = scope_id
     if profile.password_hash and 'exam-user' in selected:
         request['examen_password_hash'] = profile.password_hash
-    if profile.crypto_serial and 'cryptopro' in selected:
-        request['cryptopro_serial'] = profile.crypto_serial
     if profile.crypto_installer_url and 'cryptopro' in selected:
         request['cryptopro_installer_url'] = profile.crypto_installer_url
     elif 'cryptopro' in selected:

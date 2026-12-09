@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import zlib
 from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -62,38 +63,6 @@ def parse_serial(text):
     return match[0]
 
 
-def from_file(path):
-    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
-    with os.fdopen(os.open(path, flags), 'rb') as source:
-        metadata = os.fstat(source.fileno())
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError('Выберите обычный файл с ключом или архив установки.')
-        archive = source.read(2) == b'\x1f\x8b' or str(path).lower().endswith(('.tar.gz', '.tgz'))
-        source.seek(0)
-        if archive:
-            if metadata.st_size > ARCHIVE_LIMIT:
-                raise ValueError('Архив установки должен быть размером до 32 МиБ.')
-            return from_install_archive(source)
-        content = source.read(LIMIT + 1)
-    if len(content) > LIMIT:
-        raise ValueError('Файл с ключом должен быть размером до 64 КиБ.')
-    for encoding in ('utf-8-sig', 'cp1251'):
-        try:
-            text = content.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        raise ValueError('Не удалось прочитать текстовый файл с ключом.')
-    if '\0' in text:
-        raise ValueError('Выберите текстовый файл с серийным номером КриптоПро.')
-    serials = {canonical(match[0]): match[0] for match in SERIAL.finditer(text)
-               if re.search('[0-9]', match[0]) and re.search('[A-Z]', match[0])}
-    if len(serials) != 1:
-        raise ValueError('В файле должен быть ровно один серийный номер КриптоПро CSP.')
-    return next(iter(serials.values()))
-
-
 def unpack_tar(source):
     with gzip.GzipFile(fileobj=source) as zipped:
         data = zipped.read(ARCHIVE_LIMIT + 1)
@@ -102,7 +71,7 @@ def unpack_tar(source):
     return tarfile.open(fileobj=io.BytesIO(data), mode='r:')
 
 
-def from_install_archive(source, destination=None):
+def from_install_archive(source, destination=None, *, verify_packages=False):
     try:
         with unpack_tar(source) as outer:
             wrappers = [member for member in outer if member.isfile()
@@ -121,7 +90,7 @@ def from_install_archive(source, destination=None):
                 raise ValueError('Во встроенном архиве не найден файл rpm/i.sh с ключом.')
             with inner.extractfile(entries[0]) as script:
                 assignments = KEY_ASSIGNMENT.findall(script.read())
-            if destination is not None:
+            if destination is not None or verify_packages:
                 extract_packages(inner, destination)
     except (OSError, EOFError, tarfile.TarError, zlib.error):
         raise ValueError('Не удалось прочитать архив установки КриптоПро.') from None
@@ -141,7 +110,7 @@ def extract_packages(inner, destination):
     for member in inner.getmembers():
         if not member.name.endswith('.rpm'):
             continue
-        name = member.name.removeprefix('./')
+        name = member.name[2:] if member.name.startswith('./') else member.name
         if name in members or not member.isfile():
             raise ValueError('В архиве найден повторяющийся или недопустимый RPM.')
         members[name] = member
@@ -153,7 +122,16 @@ def extract_packages(inner, destination):
             data = package.read()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f'Контрольная сумма RPM {Path(path).name} не совпадает.')
-        (destination / Path(path).name).write_bytes(data)
+        if destination is not None:
+            (destination / Path(path).name).write_bytes(data)
+
+
+def validate_local_archive(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > ARCHIVE_LIMIT:
+            raise ValueError('Выберите обычный архив КриптоПро размером до 32 МиБ.')
+        from_install_archive(source, verify_packages=True)
 
 
 def installer_url(value):
@@ -180,10 +158,14 @@ def download_installer(url):
         request = Request(url, headers={'User-Agent': 'DNO-GIA-MOS12'})
         with build_opener(InstallerRedirect()).open(request, timeout=20) as response:
             data = response.read(ARCHIVE_LIMIT + 1)
-    except (OSError, ValueError):
+    except HTTPError as error:
+        raise RuntimeError(f'Сервер не предоставил архив КриптоПро. HTTP {error.code}.') from None
+    except (URLError, OSError, ValueError):
         raise RuntimeError('Не удалось скачать архив КриптоПро по HTTPS.') from None
     if len(data) > ARCHIVE_LIMIT:
         raise ValueError('Архив установки должен быть размером до 32 МиБ.')
+    if not data.startswith(b'\x1f\x8b'):
+        raise ValueError('По ссылке получен файл другого формата. Нужна прямая ссылка на архив TAR.GZ.')
     return io.BytesIO(data)
 
 
@@ -232,7 +214,7 @@ def installer_source(value):
     raise ValueError('Укажите путь к архиву установки или HTTPS-ссылку.')
 
 
-def install_bundle(report, *, path=None, url=None, serial=None):
+def install_bundle(report, *, path=None, url=None):
     import printers
 
     if (path is None) == (url is None):
@@ -249,8 +231,7 @@ def install_bundle(report, *, path=None, url=None, serial=None):
                 raise ValueError('Выберите обычный архив КриптоПро размером до 32 МиБ.')
         report(1, 'Проверка комплекта RPM КриптоПро')
         destination = Path(folder)
-        archive_serial = from_install_archive(source, destination)
-        key = parse_serial(serial) if serial else archive_serial
+        key = from_install_archive(source, destination)
         packages = {name: str(destination / f'{name}-{version}.rpm') for name, version, _ in RPM_PACKAGES}
         with printers.locked():
             report(2, 'Установка пакетов КриптоПро')

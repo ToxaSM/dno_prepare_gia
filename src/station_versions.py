@@ -20,7 +20,7 @@ LIMIT = 32_768
 PACKAGE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.+-]*')
 VERSION = re.compile(r'[0-9]+(?:\.[0-9]+)+')
 INSTALLED_QUERY = '%{NAME}\t%{VERSION}\n'
-STATION_PACKAGES = ('GIA09_PPE_MSK', 'GIA11_PPE', 'koge', 'EGKR_MSK')
+STATION_PACKAGES = ('GIA09_PPE_MSK', 'GIA11_PPE', 'koge')
 
 
 @dataclass(frozen=True)
@@ -130,7 +130,8 @@ def readiness(snapshot):
 def deviations(online, snapshot=None):
     if snapshot is None:
         snapshot = audit(online)
-    stations = [(row, actual) for row, actual in snapshot if actual or not row.get('optional', False)]
+    stations = [(row, actual) for row, actual in snapshot
+                if row['package'] in STATION_PACKAGES and (actual or not row.get('optional', False))]
     if not stations:
         return []
 

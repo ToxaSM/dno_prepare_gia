@@ -352,8 +352,13 @@ x11.XCloseDisplay(display)
     run(['/usr/bin/python3', '-c', code, window, *keys], work, env, timeout=4)
 
 
-def eclipse_editor():
-    return str(exam_software.ECLIPSE_APP / 'eclipse') if exam_software.eclipse_archive_installed() else 'eclipse'
+def eclipse_launcher():
+    directory = exam_software.eclipse_archive_directory()
+    if directory == exam_software.ECLIPSE_APP:
+        return [str(directory / 'eclipse')]
+    if directory is not None:
+        return [str(directory / 'eclipse'), '-vm', str(java_tools() / 'java')]
+    return ['eclipse']
 
 
 def launch_command(name):
@@ -362,13 +367,12 @@ def launch_command(name):
                 'PyCharm': '/opt/pycharm-community/bin/pycharm.sh', 'Wing IDE': 'wing-101',
                 'BASIC-256': 'basic256', 'VS Code': 'code'}
     if name == 'Eclipse':
-        return [eclipse_editor(), '-vm', str(java_tools() / 'java')]
+        return eclipse_launcher()
     return [commands[name]]
 
 
-def eclipse_command(work, env):
-    java = java_tools(lambda *args: run(args, work, env)) / 'java'
-    return [eclipse_editor(), '-nosplash', '-data', str(work / 'eclipse-workspace'), '-vm', str(java)]
+def eclipse_command(work):
+    return [*eclipse_launcher(), '-nosplash', '-data', str(work / 'eclipse-workspace')]
 
 
 def native_result(source, result):
@@ -410,8 +414,11 @@ def codeblocks_project(work, env):
 
 
 def eclipse_compile(work, env):
-    if exam_software.eclipse_archive_installed():
-        candidates = sorted((exam_software.ECLIPSE_APP / 'plugins').glob('org.eclipse.jdt.core_*.jar'))
+    directory = exam_software.eclipse_archive_directory()
+    if directory is not None:
+        plugins = directory / 'plugins'
+        candidates = sorted(plugins.glob('org.eclipse.jdt.core.compiler.batch_*.jar'))
+        candidates.extend(sorted(plugins.glob('org.eclipse.jdt.core_*.jar')))
     else:
         candidates = [Path(file) for package in ('eclipse-jdt', 'eclipse-jdt-core')
                       for file in printers.command('rpm', '-ql', package).stdout.splitlines()
@@ -423,7 +430,9 @@ def eclipse_compile(work, env):
     project.mkdir()
     (project / 'GiaCheck.java').write_text(JAVA_SOURCE, encoding='utf-8')
     java = str(java_tools(lambda *args: run(args, work, env)) / 'java')
-    run([java, '-jar', str(jar), '-11', '-proc:none', 'GiaCheck.java'], project, env)
+    compiler_java = exam_software.eclipse_bundled_java(directory) if directory is not None else None
+    target = ['--release', '11'] if compiler_java else ['-11']
+    run([str(compiler_java or java), '-jar', str(jar), *target, '-proc:none', 'GiaCheck.java'], project, env)
     require_marker(run([java, '-cp', '.', 'GiaCheck'], project, env))
 
 
@@ -479,7 +488,7 @@ def editor_execution(name, work, display, cli):
         if name == 'Code::Blocks':
             codeblocks_project(work, display)
             return 'Рабочее окно открыто. Проект собран Code::Blocks, программа выполнена.'
-        probe_window(eclipse_command(work, display), r'Eclipse', work, display)
+        probe_window(eclipse_command(work), r'Eclipse', work, display)
         eclipse_compile(work, display)
         return 'Рабочее окно открыто. Код собран компилятором Eclipse JDT и выполнен в Java.'
 

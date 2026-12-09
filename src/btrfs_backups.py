@@ -120,12 +120,21 @@ def system_layout():
     if not FS_UUID.fullmatch(filesystem) or any(row['fstype'] != 'btrfs' or row['uuid'] != filesystem or row['target'] != target
                                                for row, target in zip(roots, ('/', '/home'))):
         raise RuntimeError('Нужны отдельные подтома / и /home на одной Btrfs.')
-    names = boot_layout(Path('/etc/fstab').read_text(encoding='utf-8'), filesystem)
-    mounted = tuple(int(mount_options(row['options'])['subvolid']) for row in roots)
+    names = tuple((row.get('fsroot') or '').lstrip('/') for row in roots)
+    if len(set(names)) != 2 or not all(NAME.fullmatch(name) for name in names):
+        raise RuntimeError('Для снимков нужны отдельные подтома / и /home верхнего уровня Btrfs.')
+    mounted = tuple(int(mount_options(row['options']).get('subvolid', '0')) for row in roots)
+    if any(volume <= 5 for volume in mounted) or mounted[0] == mounted[1]:
+        raise RuntimeError('Не удалось определить отдельные смонтированные подтома / и /home.')
+    try:
+        if boot_layout(Path('/etc/fstab').read_text(encoding='utf-8'), filesystem) != names:
+            raise RuntimeError('Подтома в fstab не совпадают со смонтированными.')
+    except (OSError, ValueError, RuntimeError) as error:
+        return Layout(filesystem, names, mounted, restore_problem=f'Восстановление отключено. {error}')
     args = dict(item.split('=', 1) for item in Path('/proc/cmdline').read_text(encoding='utf-8').split() if '=' in item)
     flags = mount_options(args.get('rootflags', ''))
     kernel = Path(args.get('BOOT_IMAGE', '')).name
-    release = kernel.removeprefix('vmlinuz-') if kernel.startswith('vmlinuz-') else ''
+    release = kernel.partition('vmlinuz-')[2] if kernel.startswith('vmlinuz-') else ''
     initrd = next((name for name in (f'initrd-{release}.img', f'initramfs-{release}.img')
                    if release and Path('/boot', name).is_file()), '')
     problem = ''
@@ -321,14 +330,18 @@ class Store:
         return {'copies': rows, 'status': stage,
                 'problem': self.layout.restore_problem, 'audit': audit}
 
-    def validate_active(self):
+    def check_active(self):
         state, record = self.restore_state()
         if state == 'restart':
             raise RuntimeError('Восстановление подготовлено. Для следующей операции сначала перезагрузите компьютер.')
         if state == 'interrupted':
             raise RuntimeError(f'Восстановление прервано. Сохранены подтома и журнал в {STORE_NAME}/transactions/{record["transaction"]}.')
         if self.visible_ids() != self.layout.mounted:
-            raise RuntimeError('Смонтированные подтома отличаются от подтомов, заданных в fstab.')
+            raise RuntimeError('Смонтированные подтома изменились. Обновите список резервных копий.')
+        return state, record
+
+    def validate_active(self):
+        state, record = self.check_active()
         if state in {'booted', 'aborted'}:
             retired = self.transactions / record['transaction']
             retained = tuple(record['old'] if state == 'booted' else record['new'])
@@ -511,3 +524,12 @@ def create_before_preparation():
         layout = system_layout()
         with mounted_top(layout, writable=True) as top:
             return Store(top, layout).create('Перед подготовкой к ГИА')
+
+
+def check_backup_plan():
+    with printers.locked():
+        layout = system_layout()
+        with mounted_top(layout, writable=False) as top:
+            store = Store(top, layout)
+            store.check_active()
+            store.check_nested()

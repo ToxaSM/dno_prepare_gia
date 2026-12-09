@@ -33,16 +33,16 @@ REBOOT_AFTER=false
 
 # 📦🖥️ СПИСОК ПРИЛОЖЕНИЙ (для установки пакетов и вывода ярлыков на рабочий стол)
 GIA_APPS=("GIA11_PPE" "GIA09_PPE_MSK" "koge" "setup-gia-9" "mos-scanner-prepare" "mos-usb-repair")
-STATION_SHORTCUTS=(GIA09_PPE_MSK GIA11_PPE 'koge|Koge' EGKR_MSK)
+STATION_SHORTCUTS=(GIA09_PPE_MSK GIA11_PPE 'koge|Koge')
 IDE_SHORTCUTS=(codeblocks 'PascalABCNETLinux|pascalabcnet' 'idle3.11|idle3' wing-101
                'pycharm-community|jetbrains-pycharm-ce' 'vscode|code|com.visualstudio.code'
-               'dno-exam-eclipse|eclipse|org.eclipse.Java' kumir2-ide kumir2-classic basic256)
+               'dno-exam-eclipse|eclipse|org.eclipse.Java' kumir2-classic basic256)
 EXTRA_SHORTCUTS=(libreoffice-writer libreoffice-calc libreoffice-impress 'mc|midnight-commander'
                  'chromium-browser|chromium|org.chromium.Chromium'
                  'firefox|mozilla-firefox|org.mozilla.firefox|firefox-esr'
                  'ru.yandex.desktop.browser|yandex-browser|yandex-browser-stable'
                  'org.kde.ark|ark|ark5' 'arc-browser|company.thebrowser.Arc|net.arc.Arc|arc'
-                 setup-gia-9 mos-scanner-prepare mos-usb-repair 'org.kde.kamoso|kamoso')
+                 mos-usb-repair 'org.kde.kamoso|kamoso')
 
 # Ссылки на файлы
 URL_REFIND="https://cloud-edu.mos.ru/s/Fc5cToSTjyzpbed/download/change_refind.sh"
@@ -53,10 +53,23 @@ URL_REFIND_MIRROR="https://wiki.dno-it.ru/other_uploads/change_refind.sh"
 # ==========================================
 
 
+desktop_command_exists() {
+    local directory=$1 command=$2 entry
+    [[ -n $command ]] || return 1
+    for entry in "$directory"/*.desktop; do
+        [[ -f $entry && -r $entry ]] || continue
+        if [[ $(sed -n 's/^Exec=//p; /^Exec=/q' "$entry") == "$command" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 copy_desktop_shortcut() {
     local source=$1 directory=$2 target
     target="$directory/${source##*/}"
     if [[ ! -e $target && ! -L $target ]]; then
+        desktop_command_exists "$directory" "$(sed -n 's/^Exec=//p; /^Exec=/q' "$source")" && return 0
         install -m 755 -- "$source" "$target" || return
         echo "Создан ярлык: ${target##*/}"
     fi
@@ -67,6 +80,7 @@ terminal_shortcut() {
     [[ -x $executable && $executable =~ ^/[a-zA-Z0-9_.+/-]+$ ]] || return 0
     target="$directory/$id.desktop"
     if [[ ! -e $target && ! -L $target ]]; then
+        desktop_command_exists "$directory" "$executable" && return 0
         ( set -o noclobber
           printf '[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nTryExec=%s\nIcon=%s\nTerminal=true\n' \
               "$name" "$executable" "$executable" "$icon" > "$target"
@@ -95,6 +109,9 @@ copy_office_shortcuts() {
     fi
     for source in "${sources[@]}"; do
         name=${source##*/}
+        case ${name,,} in
+            r7-office-imageviewer.desktop|r7-office-videoplayer.desktop) continue ;;
+        esac
         case ${name,,} in
             *myoffice*|*r7office*|*r7-office*|*r7desktop*|*r7-desktop*) ;;
             *) grep -Eqi '^Name(\[[^]]+\])?=.*(Мой[ -]?Офис|My[ -]?Office|[RР][ -]?7[ -]?(Office|Офис))' "$source" || continue ;;
@@ -189,6 +206,9 @@ apply_user_config() {
                 *) apps=("${GIA_APPS[@]}") ;;
             esac
             for entry in "${apps[@]}"; do
+                case $entry in
+                    setup-gia-9|mos-scanner-prepare) continue ;;
+                esac
                 if [[ $phase == ides ]]; then
                     case "$exam_scope:$entry" in
                         computer-9:vscode\|*|computer-9:dno-exam-eclipse\|*|computer-11:basic256) continue ;;
@@ -628,9 +648,9 @@ install_gia_packages() {
     fi
     echo "📦 Установка пакетов ГИА…"
     for package in "${packages[@]}"; do
-        if ! dnf -y install "$package"; then
+        if ! dnf -y --exclude=EGKR_MSK install "$package"; then
             echo "Повторная попытка через резервный репозиторий МОС: $package"
-            dnf -y --repofrompath=gia-mos-fallback,https://os.mos.ru/repo/mos2021.1/x86_64/non-free/release/ \
+            dnf -y --exclude=EGKR_MSK --repofrompath=gia-mos-fallback,https://os.mos.ru/repo/mos2021.1/x86_64/non-free/release/ \
                 --setopt=gia-mos-fallback.gpgcheck=1 install "$package"
         fi
     done
@@ -646,9 +666,9 @@ configure_gia() {
     if command -v setup-gia-9 &> /dev/null; then
         echo "   ✅ Утилита найдена. Запуск команд..."
 
+        install_gia_packages GIA09_PPE_MSK koge GIA11_PPE || return
+        create_station_shortcuts || return
         SETUP_CMDS=(
-            "install-gia-programs"
-            "create-gia-shortcuts"
             "disable-updates"
             "restrict-network-change"
             "disable-wifi"
