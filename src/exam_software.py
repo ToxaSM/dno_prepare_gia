@@ -61,8 +61,8 @@ KEGE = (
     Requirement('chromium-browser-stable', title='Chromium'),
     Requirement('yandex-browser', title='Яндекс Браузер'),
     Requirement('plasma5-ark', title='Архиватор Ark'),
-    Requirement('vscode', '1.93.1', 'Visual Studio Code'),
-    Requirement('vscode-exam-extensions'),
+    Requirement('vscode', '1.148.0-3', 'Visual Studio Code'),
+    Requirement('vscode-exam-extensions', '1.0.0-14'),
     Requirement('dotnet-sdk-10.0', title='.NET SDK 10'),
     Requirement('java-11-openjdk-devel', '11.0.8', 'Java JDK 11'),
     Requirement('eclipse-jdt', '4.17', 'Eclipse IDE for Java Developers'),
@@ -105,7 +105,8 @@ def package_rows(output, arch):
 def compatible(package, requirement, compare):
     if not requirement.version:
         return True
-    comparison = compare(('0', package.version, ''), ('0', requirement.version, ''))
+    version, _, release = requirement.version.partition('-')
+    comparison = compare(('0', package.version, package.release if release else ''), ('0', version, release))
     return comparison == 0 if requirement.exact else comparison >= 0
 
 
@@ -220,14 +221,14 @@ def _run(needs, profile, apply, compare):
         current = installed.get(req.name, [])
         selected = next((pkg for pkg in current if compatible(pkg, req, compare)), None)
         if selected:
-            print(f'✓ {req.title or req.name}: {selected.version} уже установлен.', flush=True)
+            print(f'✓ {req.title or req.name}: {selected.version}-{selected.release} уже установлен.', flush=True)
             continue
         options = [pkg for pkg in available.get(req.name, []) if compatible(pkg, req, compare)]
         newer_installed = req.exact and any(compare(('0', pkg.version, ''), ('0', req.version, '')) > 0 for pkg in current)
         if options and not newer_installed:
             options.sort(key=cmp_to_key(lambda left, right: compare(left.label(), right.label())))
             to_install.append((req, options[-1]))
-            print(f'+ {req.title or req.name}: {options[-1].version} из репозитория.', flush=True)
+            print(f'+ {req.title or req.name}: {options[-1].version}-{options[-1].release} из репозитория.', flush=True)
         elif req.name == 'mc' and req.version == '4.8.30' and arch == 'x86_64':
             archive_mc = req
             observed = ', '.join(sorted({pkg.version for pkg in current})) or 'пакет отсутствует'
@@ -237,7 +238,7 @@ def _run(needs, profile, apply, compare):
             status = 'уже установлен' if eclipse_archive_installed() else 'из архива Eclipse Foundation (SHA-512)'
             print(f'• Eclipse IDE 2020-09 R: {status}.', flush=True)
         else:
-            observed = ', '.join(sorted({pkg.version for pkg in current + available.get(req.name, [])})) or 'нет'
+            observed = ', '.join(sorted({f'{pkg.version}-{pkg.release}' for pkg in current + available.get(req.name, [])})) or 'нет'
             missing.append(req.title_with_version())
             print(f'⚠ {missing[-1]}: подходящий пакет не выбран. Найденные версии: {observed}.', flush=True)
     if apply:
