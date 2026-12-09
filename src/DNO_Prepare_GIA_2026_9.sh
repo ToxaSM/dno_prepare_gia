@@ -259,21 +259,32 @@ apply_user_config() {
     fi
 
     if [[ $automount == true ]]; then
-        echo '💾 Настройка автомонтирования в KDE…'
-        local writer key kded_config=kded5rc
+        echo '💾 Настройка автомонтирования USB-накопителей…'
+        local writer key kded_config=kded5rc helper entry user_bus
         writer=$(command -v kwriteconfig6 || command -v kwriteconfig5) || return
         [[ $writer != */kwriteconfig6 ]] || kded_config=kded6rc
-        "$writer" --file "$kded_config" --group Module-device_automounter --key autoload true || return
-        # KDE keeps the list of previously mounted devices separately for each user.
+        helper=$(realpath -- "$(dirname -- "${BASH_SOURCE[0]}")/usb_automount.py") || return
+        if [[ ! -r $helper || ! -x /usr/bin/udisksctl ]]; then
+            echo 'Для автомонтирования USB требуются usb_automount.py и UDisks2.'
+            return 1
+        fi
+        mkdir -p -- "$config_dir/autostart" || return
+        entry=$(mktemp "$config_dir/autostart/.dno-gia-usb.XXXXXXXX") || return
+        if ! printf '[Desktop Entry]\nType=Application\nName=DNO GIA USB automount\nOnlyShowIn=KDE;\nExec=/usr/bin/python3 "%s"\n' "$helper" > "$entry" ||
+                ! mv -fT -- "$entry" "$config_dir/autostart/dno-gia-usb.desktop"; then
+            rm -f -- "$entry"
+            return 1
+        fi
+        "$writer" --file "$kded_config" --group Module-device_automounter --key autoload false || return
         for key in AutomountEnabled AutomountOnLogin AutomountOnPlugin AutomountUnknownDevices; do
-            "$writer" --file kded_device_automounterrc --group General --key "$key" true || return
+            "$writer" --file kded_device_automounterrc --group General --key "$key" false || return
         done
-        local user_bus="/run/user/$(id -u)/bus"
+        user_bus="/run/user/$(id -u)/bus"
         if [[ -S $user_bus ]]; then
             busctl --address="unix:path=$user_bus" --timeout=5s call "org.kde.${kded_config%rc}" /kded \
-                "org.kde.${kded_config%rc}" loadModule s device_automounter >/dev/null || \
-                echo 'Настройки сохранены. Для запуска автомонтирования войдите в KDE заново.'
+                "org.kde.${kded_config%rc}" unloadModule s device_automounter >/dev/null 2>&1 || true
         fi
+        echo 'Автомонтирование только USB включится при следующем входе в KDE.'
     fi
 
     if [[ $backup == true ]]; then

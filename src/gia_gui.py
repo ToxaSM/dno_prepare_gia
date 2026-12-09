@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.35'
+APP_VERSION = '1.3.36'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -111,8 +111,9 @@ ACTION_HELP = {
     'power-saving': 'Отключает сон, гибернацию, гибридный сон и переход из сна в гибернацию в systemd. '
                     'Для питания от сети и батареи в KDE отключает таймеры затемнения, выключения экрана и сна. '
                     'Закрытие крышки не переводит ноутбук в сон.',
-    'automount': 'Включает модуль device_automounter в KDE. Съёмные накопители монтируются при входе и подключении, '
-                 'в том числе незнакомые этому профилю. Настройки записываются выбранному пользователю.',
+    'automount': 'При следующем входе в KDE включает автомонтирование томов USB. '
+                 'Встроенное автомонтирование KDE отключается для выбранного пользователя. '
+                 'Внутренние диски и служебные разделы пропускаются.',
     'desktop-backup': 'Перемещает текущий рабочий стол в скрытый каталог .desktop_backup_… в домашней папке '
                       'выбранного пользователя, затем создаёт пустой рабочий стол.',
     'gia-configs': 'Переносит найденные настройки EGKR_MSK, GIA09_PPE_MSK, GIA11_PPE и koge в '
@@ -217,6 +218,9 @@ def run_preparation(request):
         autologin = setup_actions.validate_autologin_user(request.get('autologin_user'),
                                                         create_examen='exam-user' in selected)
     target = preparation_user(request.get('user'))
+    recreate_examen = request.get('recreate_examen', False)
+    if type(recreate_examen) is not bool or (recreate_examen and 'exam-user' not in selected):
+        raise ValueError('Некорректный выбор действия для Examen.')
     exam_password = request.get('examen_password_hash')
     if exam_password is not None and not setup_actions.valid_exam_password_hash(exam_password):
         raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
@@ -280,7 +284,7 @@ def run_preparation(request):
             print(f'[{index}/{step_count}] {title}', flush=True)
         try:
             if step == 'exam-user':
-                setup_actions.prepare_exam_user(exam_password)
+                setup_actions.prepare_exam_user(exam_password, recreate=recreate_examen)
                 target = setup_actions.EXAM_USER
                 status = 0
             elif step == 'autologin':
@@ -827,7 +831,6 @@ def gui(target_user, backup_session=None):
             self.checking = False
             self.check_pending = False
             self.startup_update_checked = False
-            self.license_startup_checked = False
             self.license_state = {'installed': cryptopro_license.installed(), 'active': None, 'pending': False}
             self.crypto_installing = False
             self.update_check_running = False
@@ -1019,7 +1022,7 @@ def gui(target_user, backup_session=None):
                 return True
             return False
 
-        def ask_dropped_profile(self, title, note, *, choose_mode=False):
+        def ask_topmost(self, title, note, *, accept_label='Запустить', alternate_label=None):
             dialog = tk.Toplevel(self.root)
             dialog.withdraw()
             dialog.title(title)
@@ -1039,9 +1042,9 @@ def gui(target_user, backup_session=None):
 
             cancel = ttk.Button(controls, text='Отмена', command=finish)
             cancel.pack(side='right')
-            if choose_mode:
-                ttk.Button(controls, text='Ручная подготовка', command=lambda: finish(False)).pack(side='right', padx=6)
-            ttk.Button(controls, text='Полная подготовка' if choose_mode else 'Запустить',
+            if alternate_label:
+                ttk.Button(controls, text=alternate_label, command=lambda: finish(False)).pack(side='right', padx=6)
+            ttk.Button(controls, text=accept_label,
                        command=lambda: finish(True), style='Action.TButton').pack(side='right', padx=(0, 6))
             dialog.protocol('WM_DELETE_WINDOW', finish)
             dialog.bind('<Escape>', lambda _event: finish())
@@ -1073,9 +1076,9 @@ def gui(target_user, backup_session=None):
                     return
                 mode = profile.mode
                 if mode is None:
-                    full = self.ask_dropped_profile('Режим подготовки',
+                    full = self.ask_topmost('Режим подготовки',
                                                     'В этом профиле режим не указан. Выберите способ запуска.',
-                                                    choose_mode=True)
+                                                    accept_label='Полная подготовка', alternate_label='Ручная подготовка')
                     if full is None:
                         return
                     mode = 'full' if full else 'manual'
@@ -1090,7 +1093,7 @@ def gui(target_user, backup_session=None):
                     note += '\nВ конце подготовки будет отключена сеть.'
                 if profile.answers.get('reboot', full):
                     note += '\nПосле завершения запланирована перезагрузка.'
-                if self.ask_dropped_profile('Автоматическая подготовка', note):
+                if self.ask_topmost('Автоматическая подготовка', note):
                     profile.answers['confirm'] = True
                     self.prepare(full=full, profile=profile, automatic=True)
             finally:
@@ -1101,12 +1104,6 @@ def gui(target_user, backup_session=None):
             self.update_crypto_page()
             text, style = self.license_readiness()
             self.crypto_readiness.configure(text=text, style=style)
-            if not self.license_startup_checked:
-                self.license_startup_checked = True
-                if (state['active'] is False and not self.profile_crypto_installer_url
-                        and not self.closing.is_set() and not self.busy
-                        and not self.root.tk.call('grab', 'current', self.root)):
-                    self.root.after_idle(self.open_crypto_installer)
 
         def license_readiness(self):
             packages = self.license_state.get('packages')
@@ -3318,6 +3315,15 @@ def gui(target_user, backup_session=None):
             if not selected or confirm is False or (confirm is None and not messagebox.askokcancel(title, prompt, parent=self.root)):
                 return
             request = {'steps': selected, 'user': configuration_user, 'allow_stop': True, 'defer_network': defer_network}
+            if 'exam-user' in selected and not new_exam_user:
+                choice = self.ask_topmost('Учётная запись Examen',
+                    'Учётная запись Examen уже существует. Можно применить настройки поверх неё или создать чистый профиль. '
+                    'При пересоздании предыдущая домашняя папка сохраняется, а пароль и идентификатор пользователя сохраняются. '
+                    'Для пересоздания нужно выйти из Examen.',
+                    accept_label='Пересоздать профиль', alternate_label='Настроить поверх')
+                if choice is None:
+                    return
+                request['recreate_examen'] = choice
             if autologin_user:
                 request['autologin_user'] = autologin_user
             if exam:

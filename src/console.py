@@ -197,6 +197,17 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         history_path(user)
     defer_network = 'network-disable' in selected
     request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True}
+    if 'exam-user' in selected and setup_actions.exam_user_exists() and sys.stdin.isatty():
+        try:
+            answer = input('Examen уже существует. Введите 1, чтобы настроить поверх, '
+                           '2, чтобы пересоздать профиль с сохранением старой папки, '
+                           'или Enter для отмены: ').strip()
+        except EOFError:
+            answer = ''
+        if answer not in ('1', '2'):
+            print('Подготовка отменена.')
+            return 0
+        request['recreate_examen'] = answer == '2'
     request['system_backup'] = answers.get('system_backup', True)
     if answers.get('keep_one_backup') is True:
         request['keep_one_backup'] = True

@@ -8,6 +8,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -159,7 +160,34 @@ def exam_user_exists():
     return True
 
 
-def prepare_exam_user(configured_hash=None):
+def reset_exam_home(account, home):
+    if home != Path('/home') / EXAM_USER:
+        raise RuntimeError('Пересоздание доступно для профиля с домашней папкой /home/Examen.')
+    processes = printers.command('pgrep', '-u', str(account.pw_uid))
+    if processes.returncode != 1:
+        raise RuntimeError('Выйдите из всех сеансов Examen и повторите подготовку из другой учётной записи.')
+    backup = Path(tempfile.mkdtemp(prefix='.dno-examen-backup-', dir=home.parent))
+    staged = backup / 'new-home'
+    saved = backup / EXAM_USER
+    try:
+        shutil.copytree('/etc/skel', staged, symlinks=True)
+        printers.checked('chown', '-hR', '--', f'{account.pw_uid}:{account.pw_gid}', str(staged))
+        staged.chmod(stat.S_IMODE(home.stat().st_mode))
+        home.rename(saved)
+        try:
+            staged.rename(home)
+        except OSError:
+            saved.rename(home)
+            raise
+    finally:
+        if staged.exists():
+            shutil.rmtree(staged)
+        if not saved.exists():
+            backup.rmdir()
+    print(f'Новый профиль Examen создан. Предыдущая домашняя папка сохранена в {saved}.', flush=True)
+
+
+def prepare_exam_user(configured_hash=None, *, recreate=False):
     with printers.locked(timeout=5):
         try:
             account = pwd.getpwnam(EXAM_USER)
@@ -185,6 +213,8 @@ def prepare_exam_user(configured_hash=None):
             raise RuntimeError('Домашний каталог Examen отсутствует или принадлежит другому пользователю.')
 
         printers.checked('usermod', '--append', '--groups', 'wheel', '--shell', '/bin/bash', '--', EXAM_USER)
+        if recreate and not new_account:
+            reset_exam_home(account, home)
         if new_account:
             subprocess.run(['/usr/sbin/chpasswd', '--encrypted'], input=f'{EXAM_USER}:{password_hash}\n',
                            encoding='ascii', check=True, timeout=10)

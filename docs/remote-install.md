@@ -11,7 +11,7 @@ ssh -t admin@mos12-host
 ```bash
 (
   set -eu
-  version=1.3.35
+  version=1.3.36
   repo=ToxaSM/dno_prepare_gia
   package="dno-gia-${version}-1.x86_64.rpm"
   tmp=$(mktemp -d)
