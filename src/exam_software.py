@@ -55,6 +55,12 @@ COMMON = (
     Requirement('mc', '4.8.30', 'Midnight Commander'),
 )
 KEGE = (
+    Requirement('myoffice-education', '3.1', 'МойОфис'),
+    Requirement('r7-office', '7.3', 'Р7-Офис'),
+    Requirement('firefox', title='Mozilla Firefox'),
+    Requirement('chromium-browser-stable', title='Chromium'),
+    Requirement('yandex-browser', title='Яндекс Браузер'),
+    Requirement('plasma5-ark', title='Архиватор Ark'),
     Requirement('vscode', '1.93.1', 'Visual Studio Code'),
     Requirement('vscode-exam-extensions'),
     Requirement('dotnet-sdk-10.0', title='.NET SDK 10'),
@@ -197,7 +203,6 @@ def _run(needs, profile, apply, compare):
     arch = printers.checked('rpm', '--eval', '%{_arch}').strip()
     installed = system_packages(needs, arch)
     print(f'ПО для {PROFILES[profile]} · перечень РЦОИ 2027 года', flush=True)
-    print('Офисный комплект: LibreOffice. Для встроенных программ используется набор МОС12.', flush=True)
     unresolved = [req for req in needs if not any(compatible(pkg, req, compare) for pkg in installed.get(req.name, []))]
     available = {}
     if unresolved:
