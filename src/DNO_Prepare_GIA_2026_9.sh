@@ -259,32 +259,45 @@ apply_user_config() {
     fi
 
     if [[ $automount == true ]]; then
-        echo '💾 Настройка автомонтирования USB-накопителей…'
-        local writer key kded_config=kded5rc helper entry user_bus
+        echo '💾 Настройка автомонтирования известных устройств в KDE…'
+        local writer key kded_config=kded5rc helper volumes udi mounted windows_mounted=false
+        local automount_config="$config_dir/kded_device_automounterrc"
         writer=$(command -v kwriteconfig6 || command -v kwriteconfig5) || return
         [[ $writer != */kwriteconfig6 ]] || kded_config=kded6rc
         helper=$(realpath -- "$(dirname -- "${BASH_SOURCE[0]}")/usb_automount.py") || return
-        if [[ ! -r $helper || ! -x /usr/bin/udisksctl ]]; then
-            echo 'Для автомонтирования USB требуются usb_automount.py и UDisks2.'
-            return 1
-        fi
-        mkdir -p -- "$config_dir/autostart" || return
-        entry=$(mktemp "$config_dir/autostart/.dno-gia-usb.XXXXXXXX") || return
-        if ! printf '[Desktop Entry]\nType=Application\nName=DNO GIA USB automount\nOnlyShowIn=KDE;\nExec=/usr/bin/python3 "%s"\n' "$helper" > "$entry" ||
-                ! mv -fT -- "$entry" "$config_dir/autostart/dno-gia-usb.desktop"; then
-            rm -f -- "$entry"
-            return 1
-        fi
-        "$writer" --file "$kded_config" --group Module-device_automounter --key autoload false || return
-        for key in AutomountEnabled AutomountOnLogin AutomountOnPlugin AutomountUnknownDevices; do
-            "$writer" --file kded_device_automounterrc --group General --key "$key" false || return
-        done
-        user_bus="/run/user/$(id -u)/bus"
+        volumes=$(/usr/bin/python3 "$helper") || return
+
+        local user_bus="/run/user/$(id -u)/bus" service="org.kde.${kded_config%rc}"
+        local -a kded_call=(busctl --address="unix:path=$user_bus" --timeout=5s call "$service" /kded "$service")
         if [[ -S $user_bus ]]; then
-            busctl --address="unix:path=$user_bus" --timeout=5s call "org.kde.${kded_config%rc}" /kded \
-                "org.kde.${kded_config%rc}" unloadModule s device_automounter >/dev/null 2>&1 || true
+            "${kded_call[@]}" unloadModule s device_automounter >/dev/null 2>&1 || true
         fi
-        echo 'Автомонтирование только USB включится при следующем входе в KDE.'
+
+        # Stop using the separate USB automounter from 1.3.36.
+        local old_entry="$config_dir/autostart/dno-gia-usb.desktop"
+        if [[ -f $old_entry ]] && grep -Fxq 'Name=DNO GIA USB automount' "$old_entry"; then
+            rm -f -- "$old_entry" || return
+            pkill -TERM -u "$(id -u)" -fx "/usr/bin/python3 $helper" || true
+        fi
+        while read -r udi mounted; do
+            [[ -n $udi ]] || continue
+            for key in EverMounted LastSeenMounted ForceAttachAutomount ForceLoginAutomount ForceAutomount; do
+                "$writer" --file "$automount_config" --group Devices --group "$udi" --key "$key" --delete || return
+            done
+            [[ $mounted != 1 ]] || windows_mounted=true
+        done <<< "$volumes"
+        for key in AutomountEnabled AutomountOnLogin AutomountOnPlugin; do
+            "$writer" --file "$automount_config" --group General --key "$key" true || return
+        done
+        "$writer" --file "$automount_config" --group General --key AutomountUnknownDevices false || return
+        "$writer" --file "$config_dir/$kded_config" --group Module-device_automounter --key autoload true || return
+        if [[ $windows_mounted == true ]]; then
+            echo 'Внутренний раздел Windows уже смонтирован. Настройки вступят в силу после выхода и повторного входа в KDE.'
+        elif [[ -S $user_bus ]] && [[ $("${kded_call[@]}" loadModule s device_automounter 2>/dev/null) == 'b true' ]]; then
+            echo 'Автомонтирование известных устройств применено в текущем сеансе KDE.'
+        else
+            echo 'Автомонтирование известных устройств включится при следующем входе в KDE.'
+        fi
     fi
 
     if [[ $backup == true ]]; then
