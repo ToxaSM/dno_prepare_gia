@@ -221,6 +221,18 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
     defer_network = 'network-disable' in selected
     request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True,
                'full_preparation': full}
+    if 'software-gia11' in selected:
+        replace_yandex = answers.get('replace_yandex', full)
+        if not full and 'replace_yandex' not in answers and sys.stdin.isatty():
+            try:
+                if exam_software.yandex_installer_present():
+                    reply = input(exam_software.YANDEX_REPLACEMENT_QUESTION + '? [д/Н]: ').strip().lower()
+                    replace_yandex = reply in {'д', 'да', 'y', 'yes'}
+            except EOFError:
+                pass
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f'Не удалось проверить наличие пакета get-yandex-browser: {error}', flush=True)
+        request['replace_yandex'] = replace_yandex
     if 'exam-user' in selected and setup_actions.exam_user_exists() and sys.stdin.isatty():
         try:
             answer = input('Examen уже существует. Введите 1, чтобы настроить поверх, '

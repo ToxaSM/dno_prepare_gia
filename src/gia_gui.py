@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.40'
+APP_VERSION = '1.3.42'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -215,6 +215,9 @@ def run_preparation(request):
         ordered = targeted_preparation_actions(*exam_scope.split('-', 1))
     if not set(selected).issubset(ordered):
         raise ValueError('Список действий не соответствует выбранному режиму подготовки.')
+    replace_yandex = request.get('replace_yandex', False)
+    if type(replace_yandex) is not bool:
+        raise ValueError('Укажите, разрешена ли замена пакета Яндекс Браузера.')
     autologin = None
     if 'autologin' in selected:
         autologin = setup_actions.validate_autologin_user(request.get('autologin_user'),
@@ -295,7 +298,7 @@ def run_preparation(request):
                 setup_actions.configure_autologin(autologin)
                 status = 0
             elif step in SOFTWARE_ACTIONS:
-                status = exam_software.run(SOFTWARE_ACTIONS[step], apply=True)
+                status = exam_software.run(SOFTWARE_ACTIONS[step], apply=True, replace_yandex=replace_yandex)
             elif step in setup_actions.SETTINGS:
                 setup_actions.change_setting(step, user=target)
                 status = 0
@@ -1687,7 +1690,8 @@ def gui(target_user, backup_session=None):
             profile.answers = {}
             profile.autologin_user = None
             selections = set(profile.actions)
-            questions = (('machine-id', 'rename'), ('exam-user', 'exam_user'), ('network-disable', 'network'))
+            questions = (('machine-id', 'rename'), ('exam-user', 'exam_user'),
+                         ('software-gia11', 'replace_yandex'), ('network-disable', 'network'))
             for step, answer in questions:
                 if step not in selections:
                     continue
@@ -3103,7 +3107,8 @@ def gui(target_user, backup_session=None):
             for warning in warnings:
                 self.append(warning + '\n')
 
-        def stream(self, kind, *params, crypto_errors=None, backup_errors=None, crypto_download_errors=None):
+        def stream(self, kind, *params, crypto_errors=None, backup_errors=None, crypto_download_errors=None,
+                   software_warnings=None):
             preparation = kind == 'app' and params and params[0] == 'prepare'
             show_progress = preparation or (kind == 'app' and params and params[0] == 'cryptopro-install')
 
@@ -3129,6 +3134,9 @@ def gui(target_user, backup_session=None):
                     crypto_download_errors.append(line.strip())
                 if backup_errors is not None and line.startswith('Подготовка остановлена до первого действия.'):
                     backup_errors.append(line.strip())
+                if software_warnings is not None and (line.startswith(exam_software.SOFTWARE_PENDING)
+                                                      or line.startswith(f'⚠ Яндекс Браузер: {exam_software.YANDEX_EXTRA_REMOVALS}')):
+                    software_warnings.append(line.strip())
                 self.post_event(('log', line))
 
             try:
@@ -3271,7 +3279,7 @@ def gui(target_user, backup_session=None):
                 answers.setdefault('scanner', False)
             if automatic:
                 for key in preparation_profile.QUESTIONS:
-                    if key not in ('autologin', 'system_backup', 'keep_one_backup'):
+                    if key not in ('autologin', 'system_backup', 'keep_one_backup', 'replace_yandex'):
                         answers.setdefault(key, full or key not in ('printer', 'scanner', 'reboot'))
             if full:
                 rename = answers.get('rename')
@@ -3367,6 +3375,21 @@ def gui(target_user, backup_session=None):
                 return
             request = {'steps': selected, 'user': configuration_user, 'allow_stop': True, 'defer_network': defer_network,
                        'full_preparation': full}
+            if 'software-gia11' in selected:
+                replace_yandex = answers.get('replace_yandex')
+                if replace_yandex is None:
+                    try:
+                        legacy_installer = exam_software.yandex_installer_present()
+                    except (OSError, subprocess.SubprocessError) as error:
+                        self.append(f'Не удалось проверить наличие пакета get-yandex-browser: {error}')
+                    else:
+                        if legacy_installer:
+                            replace_yandex = messagebox.askyesno(
+                                'Яндекс Браузер', exam_software.YANDEX_REPLACEMENT_QUESTION + '?\n\n'
+                                'Если DNF потребует удалить другие пакеты, замена будет пропущена. '
+                                'Остальное ПО будет устанавливаться в любом случае.', parent=self.root)
+                            answers['replace_yandex'] = replace_yandex
+                request['replace_yandex'] = replace_yandex is True
             if 'exam-user' in selected and not new_exam_user:
                 choice = self.ask_topmost('Учётная запись Examen',
                     'Учётная запись Examen уже существует. Можно применить настройки поверх неё или создать чистый профиль. '
@@ -3395,6 +3418,7 @@ def gui(target_user, backup_session=None):
             crypto_errors = []
             crypto_download_errors = []
             backup_errors = []
+            software_warnings = []
             prepare_hardware = full or (automatic and (answers.get('printer') or answers.get('scanner')))
             self.backups_requested = False
             if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
@@ -3428,6 +3452,8 @@ def gui(target_user, backup_session=None):
                     messagebox.showerror('КриптоПро', '\n'.join(crypto_errors), parent=self.root)
                 if backup_errors:
                     messagebox.showerror('Системная копия', '\n'.join(backup_errors), parent=self.root)
+                if software_warnings and not self.stop_requested:
+                    messagebox.showwarning('Установка экзаменационного ПО', '\n\n'.join(software_warnings), parent=self.root)
                 if code == 3:
                     self.finish_preparation_timer()
                     self.status.set(f'{title} — не удалось подготовить Examen. Подробности в журнале.')
@@ -3463,7 +3489,8 @@ def gui(target_user, backup_session=None):
                 payload = json.dumps(request)
                 self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload, crypto_errors=crypto_errors,
                                                                backup_errors=backup_errors,
-                                                               crypto_download_errors=crypto_download_errors),
+                                                               crypto_download_errors=crypto_download_errors,
+                                                               software_warnings=software_warnings),
                              done, True, determinate=True)
 
             def launch():

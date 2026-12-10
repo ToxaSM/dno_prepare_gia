@@ -1,5 +1,6 @@
 """Install the MOS12 workstation applications listed by Moscow RCOI for 2027."""
 
+from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass
 from functools import cmp_to_key
 import hashlib
@@ -16,9 +17,16 @@ SOURCES = {'kege': RCOI + '11/Перечень_ПО_ЕГЭ_ИНФ-2027_г.pdf',
 PROFILES = {'kege': 'КЕГЭ', 'koge': 'КОГЭ', 'all': 'КЕГЭ и КОГЭ'}
 ECLIPSE_RELEASE = '2026-06'
 ECLIPSE_FILENAME = f'eclipse-java-{ECLIPSE_RELEASE}-R-linux-gtk-x86_64.tar.gz'
+ECLIPSE_DESKTOP_FILENAME = f'Eclipse_IDE_{ECLIPSE_RELEASE}.desktop'
+ECLIPSE_DNO_MIRROR = 'https://dno-it.ru/tmp/'
 ECLIPSE_URLS = (('Облако МОС', 'https://cloud-edu.mos.ru/s/wD7JrAxTMBEqWTG/download/' + ECLIPSE_FILENAME),
+                ('DNO IT', ECLIPSE_DNO_MIRROR + ECLIPSE_FILENAME),
                 ('Eclipse Foundation', 'https://download.eclipse.org/technology/epp/downloads/release/'
                  f'{ECLIPSE_RELEASE}/R/{ECLIPSE_FILENAME}'))
+ECLIPSE_DESKTOP_URLS = (
+    ('Облако МОС', 'https://cloud-edu.mos.ru/s/WXqzYc5j5jo6NG8/download/' + ECLIPSE_DESKTOP_FILENAME),
+    ('DNO IT', ECLIPSE_DNO_MIRROR + ECLIPSE_DESKTOP_FILENAME),
+)
 ECLIPSE_SHA512 = ('7e30aeaf1227068d00deabe45f397a9cb82a251f77c4df760e471f0811b9de4d5b5fc'
                   'dfbe2ab750f0c9db68d3de763e32ae739ef4dc03617f7892f2accd3f344')
 ECLIPSE_APP = Path(f'/opt/eclipse-java-{ECLIPSE_RELEASE}')
@@ -31,6 +39,11 @@ MC_ARCHIVE_SHA256 = '95ad7615efad8e1c353bf7d66af8bd629d24891fcb7c8f2482338ea2c25
 MC_ARCHIVE_CACHE = Path('/var/cache/dno-gia')
 RPM_FORMAT = 'DNO|%{name}|%{epoch}|%{version}|%{release}|%{arch}'
 EXTENSIONS = ('ms-dotnettools.csharp', 'ms-vscode.cpptools')
+YANDEX_BROWSER = 'yandex-browser'
+YANDEX_INSTALLER = 'get-yandex-browser'
+YANDEX_REPLACEMENT_QUESTION = 'Заменить пакет get-yandex-browser на Яндекс Браузер из репозитория'
+YANDEX_EXTRA_REMOVALS = 'Замена потребует удаления дополнительных пакетов:'
+SOFTWARE_PENDING = 'Требуют внимания: '
 
 
 @dataclass(frozen=True)
@@ -65,7 +78,7 @@ KEGE = (
     Requirement('r7-office', '7.3', 'Р7-Офис'),
     Requirement('firefox', title='Mozilla Firefox'),
     Requirement('chromium-browser-stable', title='Chromium'),
-    Requirement('yandex-browser', title='Яндекс Браузер'),
+    Requirement(YANDEX_BROWSER, title='Яндекс Браузер'),
     Requirement('plasma5-ark', title='Архиватор Ark'),
     Requirement('vscode', '1.148.0-3', 'Visual Studio Code'),
     Requirement('vscode-exam-extensions', '1.0.0-14'),
@@ -195,26 +208,55 @@ def install_eclipse_archive():
     print(f'Eclipse IDE установлен в {ECLIPSE_APP}.', flush=True)
 
 
+def eclipse_desktop_name():
+    # Take only the display name. Launch options come from the verified local installation.
+    for label, url in ECLIPSE_DESKTOP_URLS:
+        try:
+            result = subprocess.run(['/usr/bin/curl', '--fail', '--location', '--silent', '--show-error',
+                                     '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '5',
+                                     '--max-time', '10', '--max-filesize', '16384', url],
+                                    capture_output=True, check=True, stdin=subprocess.DEVNULL)
+            template = ConfigParser(interpolation=None)
+            template.read_string(result.stdout.decode('utf-8-sig'))
+            entry = template['Desktop Entry']
+            name = entry.get('Name', '').strip()
+            if entry.get('Type') == 'Application' and name.isprintable() and len(name) <= 120:
+                print(f'Шаблон ярлыка Eclipse получен из источника «{label}».', flush=True)
+                return name
+        except (OSError, UnicodeError, KeyError, ConfigError, subprocess.SubprocessError):
+            pass
+        print(f'Не удалось получить шаблон ярлыка Eclipse из источника «{label}».', flush=True)
+    return f'Eclipse IDE for Java Developers ({ECLIPSE_RELEASE} R)'
+
+
 def write_eclipse_menu():
     directory = eclipse_archive_directory()
     if directory is None:
         raise RuntimeError('Не найдена проверенная установка Eclipse.')
     java_option = ''
-    release = ECLIPSE_RELEASE if directory == ECLIPSE_APP else '2020-09'
     if directory == LEGACY_ECLIPSE_APP:
         files = printers.checked('rpm', '-ql', 'java-11-openjdk-headless').splitlines()
         java = next((file for file in files if file.startswith('/usr/lib/jvm/') and file.endswith('/bin/java') and Path(file).is_file()), None)
         if not java:
             raise RuntimeError('Не найден исполняемый файл OpenJDK 11 для запуска Eclipse 2020-09.')
         java_option = f' -vm {java}'
+    command = f'{directory}/eclipse{java_option}'
+    icon = f'{directory}/icon.xpm'
+    name = None
+    if not ECLIPSE_DESKTOP.is_symlink() and ECLIPSE_DESKTOP.is_file():
+        previous = ECLIPSE_DESKTOP.read_text(encoding='utf-8', errors='replace').splitlines()
+        if f'Exec={command}' in previous:
+            name = next((line[5:] for line in previous if line.startswith('Name=')), None)
+    if not name:
+        name = eclipse_desktop_name() if directory == ECLIPSE_APP else 'Eclipse IDE for Java Developers (2020-09 R)'
     ECLIPSE_DESKTOP.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=ECLIPSE_DESKTOP.parent, delete=False) as output:
         temp = Path(output.name)
         output.write(f'''[Desktop Entry]
 Type=Application
-Name=Eclipse IDE for Java Developers ({release} R)
-Exec={directory}/eclipse{java_option}
-Icon={directory}/icon.xpm
+Name={name}
+Exec={command}
+Icon={icon}
 Terminal=false
 Categories=Development;IDE;
 ''')
@@ -226,15 +268,58 @@ Categories=Development;IDE;
             temp.unlink()
 
 
-def run(profile, apply=False):
+def yandex_installer_present():
+    return printers.command('rpm', '-q', '--quiet', YANDEX_INSTALLER, timeout=5).returncode == 0
+
+
+def replace_yandex_installer(package):
+    import dnf
+    import dnf.exceptions
+
+    try:
+        with dnf.Base() as base:
+            base.conf.read()
+            base.conf.clean_requirements_on_remove = False
+            base.read_all_repos()
+            base.fill_sack()
+            if base.sack.query().installed().filter(name=YANDEX_INSTALLER):
+                base.remove(YANDEX_INSTALLER)
+            base.install(package.spec())
+            if not base.resolve(allow_erasing=True):
+                return
+            installs = base.transaction.install_set
+            replaced = {(item.name, item.arch) for item in installs}
+            extra_removals = sorted({str(item) for item in base.transaction.remove_set
+                                     if item.name != YANDEX_INSTALLER and (item.name, item.arch) not in replaced})
+            if extra_removals:
+                raise RuntimeError(f'{YANDEX_EXTRA_REMOVALS} {", ".join(extra_removals)}. Замена пропущена.')
+            if not any(item.name == YANDEX_BROWSER for item in installs):
+                raise RuntimeError('DNF не включил Яндекс Браузер в транзакцию. Замена пропущена.')
+            print(f'Яндекс Браузер: выполняется проверенная замена пакета {YANDEX_INSTALLER}.', flush=True)
+            base.download_packages(installs)
+            for item in installs:
+                result, message = base.package_signature_check(item)
+                if result:
+                    raise RuntimeError(message)
+            base.do_transaction()
+    except dnf.exceptions.Error as error:
+        raise RuntimeError(f'Транзакция DNF для Яндекс Браузера: {error}') from None
+
+
+def install_packages(packages):
+    subprocess.run(['/usr/bin/dnf', '-y', 'install', *(package.spec() for package in packages)],
+                   check=True, stdin=subprocess.DEVNULL)
+
+
+def run(profile, apply=False, *, replace_yandex=False):
     import rpm
 
     needs = requirements(profile)
     with printers.locked():
-        return _run(needs, profile, apply, rpm.labelCompare)
+        return _run(needs, profile, apply, rpm.labelCompare, replace_yandex=replace_yandex)
 
 
-def _run(needs, profile, apply, compare):
+def _run(needs, profile, apply, compare, *, replace_yandex=False):
     arch = printers.checked('rpm', '--eval', '%{_arch}').strip()
     installed = system_packages(needs, arch)
     print(f'ПО для {PROFILES[profile]} · перечень РЦОИ 2027 года', flush=True)
@@ -248,6 +333,7 @@ def _run(needs, profile, apply, compare):
             raise RuntimeError(query.stderr.strip() or 'Не удалось прочитать репозитории МОС12.')
         available = package_rows(query.stdout, arch)
     to_install = []
+    browser = None
     missing = []
     use_eclipse_archive = False
     archive_mc = None
@@ -261,7 +347,10 @@ def _run(needs, profile, apply, compare):
         newer_installed = req.exact and any(compare(('0', pkg.version, ''), ('0', req.version, '')) > 0 for pkg in current)
         if options and not newer_installed:
             options.sort(key=cmp_to_key(lambda left, right: compare(left.label(), right.label())))
-            to_install.append((req, options[-1]))
+            if req.name == YANDEX_BROWSER:
+                browser = req, options[-1]
+            else:
+                to_install.append((req, options[-1]))
             print(f'+ {req.title or req.name}: {options[-1].version}-{options[-1].release} из репозитория.', flush=True)
         elif req.name == 'mc' and req.version == '4.8.30' and arch == 'x86_64':
             archive_mc = req
@@ -277,13 +366,30 @@ def _run(needs, profile, apply, compare):
             missing.append(req.title_with_version())
             print(f'⚠ {missing[-1]}: подходящий пакет не выбран. Найденные версии: {observed}.', flush=True)
     if apply:
+        # A browser conflict or archive failure must not stop the rest of the profile.
         if to_install:
-            subprocess.run(['/usr/bin/dnf', '-y', 'install', *(package.spec() for _, package in to_install)],
-                           check=True, stdin=subprocess.DEVNULL)
+            try:
+                install_packages([package for _, package in to_install])
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f'⚠ Не удалось установить пакеты экзаменационного ПО: {error}', flush=True)
             checked_installed = system_packages([req for req, _ in to_install], arch)
             for req, _ in to_install:
                 if not any(compatible(pkg, req, compare) for pkg in checked_installed.get(req.name, [])):
                     missing.append(req.title_with_version())
+        if browser:
+            req, package = browser
+            try:
+                if yandex_installer_present():
+                    if not replace_yandex:
+                        raise RuntimeError(f'Пакет {YANDEX_INSTALLER} требует подтверждения замены. Установка браузера пропущена.')
+                    replace_yandex_installer(package)
+                else:
+                    install_packages([package])
+                if not system_packages([req], arch).get(req.name):
+                    raise RuntimeError('RPM не подтвердил установку браузера.')
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                missing.append(req.title_with_version())
+                print(f'⚠ Яндекс Браузер: {error}', flush=True)
         if archive_mc:
             try:
                 checked_installed = system_packages([archive_mc], arch)
@@ -296,16 +402,20 @@ def _run(needs, profile, apply, compare):
                 missing.append(archive_mc.title_with_version())
                 print(f'⚠ Midnight Commander: {error}', flush=True)
         if use_eclipse_archive:
-            if not eclipse_archive_installed():
-                install_eclipse_archive()
-            write_eclipse_menu()
+            try:
+                if not eclipse_archive_installed():
+                    install_eclipse_archive()
+                write_eclipse_menu()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                missing.append('Eclipse IDE')
+                print(f'⚠ Eclipse IDE: {error}', flush=True)
         if profile != 'koge':
             listing = printers.command('rpm', '-ql', 'vscode-exam-extensions').stdout.splitlines()
             for extension in EXTENSIONS:
                 if not any('/' + extension + '-' in path and path.endswith('/package.json') and Path(path).is_file() for path in listing):
                     missing.append(extension + ' из vscode-exam-extensions')
     if missing:
-        print('Требуют внимания: ' + ', '.join(dict.fromkeys(missing)), flush=True)
+        print(SOFTWARE_PENDING + ', '.join(dict.fromkeys(missing)), flush=True)
         return 2
     print('Проверка комплекта завершена.' if apply else 'План установки сформирован.', flush=True)
     return 0
