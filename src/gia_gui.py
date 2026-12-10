@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.37'
+APP_VERSION = '1.3.40'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -69,7 +69,7 @@ PREPARATION_GROUPS = (
         ('autologin', 'Настроить автоматический вход'),
         ('system-update', 'Обновить систему'),
         ('sync-time', 'Синхронизировать время'),
-        ('power-saving', 'Отключить все режимы энергосбережения'),
+        ('power-saving', 'Настроить сон от батареи и энергосбережение от сети'),
         ('automount', 'Включить автомонтирование флешек'),
         ('desktop-backup', 'Очистить рабочий стол с резервной копией'),
         ('gia-configs', 'Очистить старые конфигурации ГИА с резервной копией'),
@@ -108,12 +108,12 @@ ACTION_HELP = {
     'system-update': 'Обновляет установленные RPM и их зависимости через DNF из подключённых репозиториев. '
                      'Набор обновлений зависит от текущих версий на компьютере.',
     'sync-time': 'Получает текущее время через NTP, сверяет системные часы и сообщает результат в журнале.',
-    'power-saving': 'Отключает сон, гибернацию, гибридный сон и переход из сна в гибернацию в systemd. '
-                    'Для питания от сети и батареи в KDE отключает таймеры затемнения, выключения экрана и сна. '
-                    'Закрытие крышки не переводит ноутбук в сон.',
+    'power-saving': 'При питании от сети отключает в KDE автоматический сон, затемнение, отключение экрана и сон '
+                    'при закрытии крышки. От батареи включает сон при закрытии крышки или после 60 минут простоя '
+                    '(5 минут при низком заряде). В systemd разрешает обычный сон и отключает гибернацию.',
     'automount': 'В KDE включает автомонтирование известных устройств при входе и подключении. '
                  'Сбрасывает настройки автомонтирования для внутренних разделов Windows. '
-                 'Новую флешку нужно один раз открыть вручную.',
+                 'Запоминает UUID съёмного накопителя после ручного монтирования в текущей учётной записи.',
     'desktop-backup': 'Перемещает текущий рабочий стол в скрытый каталог .desktop_backup_… в домашней папке '
                       'выбранного пользователя, затем создаёт пустой рабочий стол.',
     'gia-configs': 'Переносит найденные настройки EGKR_MSK, GIA09_PPE_MSK, GIA11_PPE и koge в '
@@ -161,6 +161,8 @@ EXAM_MODES = {'written': 'письменным экзаменам', 'computer': 
 EXAM_CHOICES = {'9': 'ГИА-9', '11': 'ГИА-11', 'both': 'Оба экзамена'}
 SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
+CRYPTO_ARCHIVE_RETRY = 5
+CRYPTO_ARCHIVE_ERROR = 'Ошибка получения архива КриптоПро:'
 STREAM_ADMIN_ACTIONS = {'prepare', 'network-final', 'network-restore', 'sync-clock', 'kernel-install', 'install', 'reboot',
                         'app-update', 'auto-printer', 'test-print', 'set-clock', 'station-install', 'cryptopro-install'}
 
@@ -232,7 +234,8 @@ def run_preparation(request):
                                        or not Path(crypto_archive).is_absolute() or '\0' in crypto_archive):
         raise ValueError('Укажите один источник архива КриптоПро.')
     plan = [(step, PREPARATION_STEP_LABELS[step]) for step in ordered if step in selected]
-    plan.sort(key=lambda item: (item[0] == 'network-disable', item[0] != 'exam-user'))
+    first = 'sync-time' if request.get('full_preparation') is True else 'exam-user'
+    plan.sort(key=lambda item: (item[0] == 'network-disable', item[0] != first, item[0] != 'exam-user'))
     with_backup = request.get('system_backup', True)
     if type(with_backup) is not bool:
         raise ValueError('Укажите, нужно ли создавать системную копию.')
@@ -269,6 +272,7 @@ def run_preparation(request):
         print('Системная резервная копия пропущена по выбранным настройкам.', flush=True)
     errors = []
     warnings = []
+    crypto_archive_failed = False
     step_count = total - 1
     for index, (step, title) in enumerate(plan, start=1):
         if stop_input is not None and select.select([stop_input], [], [], 0)[0]:
@@ -304,9 +308,13 @@ def run_preparation(request):
                 setup_actions.configure_refind()
                 status = 0
             elif step == 'cryptopro' and (crypto_installer or crypto_archive):
-                status = cryptopro_license.install_bundle(
-                    lambda stage, task: report(index * 4 + stage, task, 4),
-                    path=crypto_archive, url=crypto_installer)
+                def crypto_progress(stage, task):
+                    report(index * 4 + stage, task, 4)
+
+                if console_mode and sys.stdin.isatty():
+                    status = console.install_crypto_with_retry(crypto_progress, crypto_archive, crypto_installer)
+                else:
+                    status = cryptopro_license.install_bundle(crypto_progress, path=crypto_archive, url=crypto_installer)
             else:
                 user_args = ['--user', target] if target else []
                 scope_args = ['--exam-scope', exam_scope] if exam_scope and step in (
@@ -321,6 +329,13 @@ def run_preparation(request):
                         print(f'КриптоПро: {count}/{total_crypto} пакетов в нужных версиях, '
                               'комплект или активация не подтверждены. Загрузите экзаменационный архив.', flush=True)
                         status = 2
+        except cryptopro_license.ArchiveSourceError as error:
+            print(f'{CRYPTO_ARCHIVE_ERROR} {error}', flush=True)
+            if console_mode:
+                status = 2
+            else:
+                crypto_archive_failed = True
+                status = 0
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             prefix = 'Ошибка КриптоПро' if step == 'cryptopro' else 'Ошибка'
             print(f'{prefix}: {error}', flush=True)
@@ -342,7 +357,7 @@ def run_preparation(request):
     if errors:
         print('Требуют повторного запуска: ' + ', '.join(errors), flush=True)
         return 1
-    return 2 if warnings else 0
+    return 2 if warnings else CRYPTO_ARCHIVE_RETRY if crypto_archive_failed else 0
 
 
 def system_backup_request(request):
@@ -406,6 +421,9 @@ def administrative(action, payload):
             source = cryptopro_license.installer_source(payload)
             return cryptopro_license.install_bundle(report, path=source.get('cryptopro_installer_path'),
                                                     url=source.get('cryptopro_installer_url'))
+        except cryptopro_license.ArchiveSourceError as error:
+            print(f'{CRYPTO_ARCHIVE_ERROR} {error}', flush=True)
+            return CRYPTO_ARCHIVE_RETRY
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f'Ошибка КриптоПро: {error}', flush=True)
             return 1
@@ -827,6 +845,7 @@ def gui(target_user, backup_session=None):
             self.peripherals_dialog = None
             self.pending_network = None
             self.finalizing_network = False
+            self.waiting_for_internet = False
             self.applying_network = False
             self.checking = False
             self.check_pending = False
@@ -1920,12 +1939,15 @@ def gui(target_user, backup_session=None):
             if path:
                 self.install_crypto_archive(path)
 
-        def request_crypto_installer(self, state=None):
+        def request_crypto_installer(self, state=None, *, error=None):
             dialog = tk.Toplevel(self.root)
             dialog.title('Установщик КриптоПро')
             dialog.transient(self.root)
             panel = ttk.Frame(dialog, padding=12)
             panel.pack(fill='both', expand=True)
+            if error:
+                ttk.Label(panel, text=error, wraplength=410, justify='left', style='CardBad.TLabel').pack(
+                    anchor='w', pady=(0, 7))
             if state is not None:
                 installed = len(state['packages'])
                 total = len(cryptopro_license.RPM_PACKAGES)
@@ -1969,7 +1991,7 @@ def gui(target_user, backup_session=None):
                 license_dialog.target(dialog, dropped)
                 license_dialog.target(field, dropped)
             ttk.Button(controls, text='Выбрать архив…', command=browse).pack(side='left')
-            ttk.Button(controls, text='Отмена', command=dialog.destroy).pack(side='right')
+            ttk.Button(controls, text='Пропустить установку' if error else 'Отмена', command=dialog.destroy).pack(side='right')
             ttk.Button(controls, text='Продолжить', style='Action.TButton', command=accept).pack(side='right', padx=5)
             dialog.bind('<Return>', lambda _event: accept())
             dialog.bind('<Escape>', lambda _event: dialog.destroy())
@@ -1988,13 +2010,42 @@ def gui(target_user, backup_session=None):
                                           parent=self.root):
                 return
             self.tabs.select(self.crypto_tab)
-            self.crypto_installing = True
 
-            errors = []
+            def done(code, errors, source):
+                self.action_done('Установка КриптоПро', code, refresh_checks=False)
+                self.check_readiness()
+                if code == 0:
+                    if source.startswith('https://'):
+                        self.profile_crypto_installer_url = source
+                        try:
+                            preparation_profile.write(self.manual_profile_path, self.current_profile())
+                        except (OSError, ValueError) as error:
+                            self.append(f'Не удалось сохранить ссылку на архив КриптоПро: {error}')
+                    messagebox.showinfo('КриптоПро', 'Установка завершена. Комплект установлен, лицензия активирована.',
+                                        parent=self.root)
+                elif code != 2 or errors:
+                    messagebox.showerror('КриптоПро', '\n'.join(errors) or 'Установка не завершена. Подробности в журнале.',
+                                         parent=self.root)
+
+            self.run_crypto_install(path, done)
+
+        def retry_crypto_archive(self, errors, done):
+            source = self.request_crypto_installer(error='\n'.join(errors) or 'Не удалось получить архив КриптоПро.')
+            if source:
+                self.run_crypto_install(source.get('cryptopro_installer_url') or source['cryptopro_installer_path'], done)
+            else:
+                self.status.set('Установка КриптоПро пропущена.')
+                self.append('Установка КриптоПро пропущена.')
+                done(2, [], None)
+
+        def run_crypto_install(self, source, on_done):
+            self.crypto_installing = True
+            errors, download_errors = [], []
 
             def install():
                 try:
-                    return self.stream('app', 'cryptopro-install', path, crypto_errors=errors)
+                    return self.stream('app', 'cryptopro-install', str(source), crypto_errors=errors,
+                                       crypto_download_errors=download_errors)
                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                     errors.append(str(error))
                     self.post_event(('log', str(error)))
@@ -2002,20 +2053,10 @@ def gui(target_user, backup_session=None):
 
             def done(code):
                 self.crypto_installing = False
-                self.action_done('Установка КриптоПро', code, refresh_checks=False)
-                self.check_readiness()
-                if code == 0:
-                    if path.startswith('https://'):
-                        self.profile_crypto_installer_url = path
-                        try:
-                            preparation_profile.write(self.manual_profile_path, self.current_profile())
-                        except (OSError, ValueError) as error:
-                            self.append(f'Не удалось сохранить ссылку на архив КриптоПро: {error}')
-                    messagebox.showinfo('КриптоПро', 'Установка завершена. Комплект установлен, лицензия активирована.',
-                                        parent=self.root)
+                if code == CRYPTO_ARCHIVE_RETRY:
+                    self.retry_crypto_archive(download_errors, on_done)
                 else:
-                    messagebox.showerror('КриптоПро', '\n'.join(errors) or 'Установка не завершена. Подробности в журнале.',
-                                         parent=self.root)
+                    on_done(code, errors, str(source))
 
             self.execute('Установка КриптоПро…', install, done, determinate=True)
 
@@ -2407,10 +2448,12 @@ def gui(target_user, backup_session=None):
         def update_buttons(self):
             device = self.selected()
             blocked = self.busy or self.testing_environments or self.finalizing_network
-            for button in (self.search, self.backup_refresh,
-                           self.restore_internet, self.sync_clock, self.kernel_update):
+            for button in (self.search, self.backup_refresh, self.sync_clock, self.kernel_update):
                 button.configure(state='disabled' if blocked else 'normal')
-            preparing_blocked = blocked or self.pending_network
+            self.restore_internet.configure(state='disabled' if blocked or self.checking or self.waiting_for_internet
+                                            else 'normal')
+            self.check_again.configure(state='disabled' if self.checking or self.waiting_for_internet else 'normal')
+            preparing_blocked = blocked or self.pending_network or self.waiting_for_internet
             network_blocked = preparing_blocked or self.scanner_process or self.host_flags.get('network')
             self.disable_internet.configure(state='disabled' if network_blocked else 'normal')
             for button in (self.start, self.preparation_menu, self.reboot):
@@ -2574,6 +2617,9 @@ def gui(target_user, backup_session=None):
                 if kind == 'app-update-installed':
                     self.show_installed_update(*values)
                     continue
+                if kind == 'internet-after-restore':
+                    self.finish_internet_probe(values[0])
+                    continue
                 if kind == 'license-state':
                     self.show_license_state(values[0])
                     continue
@@ -2603,7 +2649,9 @@ def gui(target_user, backup_session=None):
                 self.update_buttons()
                 self.highlight_section()
 
-        def check_readiness(self):
+        def check_readiness(self, online=None):
+            if self.waiting_for_internet:
+                return
             if self.checking:
                 self.check_pending = True
                 return
@@ -2633,11 +2681,11 @@ def gui(target_user, backup_session=None):
                     self.post_event(('log', f'Статус КриптоПро: {error}'))
                 try:
                     check('time', setup_actions.time_synchronized)
-                    online = diagnostics.attempt(diagnostics.internet)
-                    self.post_event(('check-result', 'internet', online))
+                    access = online if online is not None else diagnostics.attempt(diagnostics.internet)
+                    self.post_event(('check-result', 'internet', access))
                     snapshot = None
                     try:
-                        snapshot = station_versions.audit(online[0] is True)
+                        snapshot = station_versions.audit(access[0] is True)
                         self.post_event(('check-station-versions', station_versions.readiness(snapshot)))
                     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
                         self.post_event(('log', f'Сверка версий станций: {error}'))
@@ -2663,7 +2711,6 @@ def gui(target_user, backup_session=None):
                 if self.closing.is_set() and not self.testing_environments:
                     self.root.after_idle(self.root.destroy)
                     return
-                self.check_again.state(['!disabled'])
                 if self.check_pending:
                     self.check_pending = False
                     self.check_readiness()
@@ -2958,6 +3005,8 @@ def gui(target_user, backup_session=None):
                 text = phrases[key][outcome] if key in self.check_results or not self.checking else 'Проверяется…'
                 if key == 'internet' and self.host_flags.get('network'):
                     text += '\nСеть ограничена'
+                elif key == 'internet' and self.waiting_for_internet:
+                    text = 'Ожидание интернета…'
                 label.configure(text=text, style=styles[outcome], wraplength=0 if key == 'time' and outcome is True else 137)
             restricted = self.host_flags.get('network')
             (self.disable_internet.grid_remove if restricted else self.disable_internet.grid)()
@@ -3054,7 +3103,7 @@ def gui(target_user, backup_session=None):
             for warning in warnings:
                 self.append(warning + '\n')
 
-        def stream(self, kind, *params, crypto_errors=None, backup_errors=None):
+        def stream(self, kind, *params, crypto_errors=None, backup_errors=None, crypto_download_errors=None):
             preparation = kind == 'app' and params and params[0] == 'prepare'
             show_progress = preparation or (kind == 'app' and params and params[0] == 'cryptopro-install')
 
@@ -3076,6 +3125,8 @@ def gui(target_user, backup_session=None):
                         pass
                 if crypto_errors is not None and line.startswith('Ошибка КриптоПро:'):
                     crypto_errors.append(line.strip())
+                if crypto_download_errors is not None and line.startswith(CRYPTO_ARCHIVE_ERROR):
+                    crypto_download_errors.append(line.strip())
                 if backup_errors is not None and line.startswith('Подготовка остановлена до первого действия.'):
                     backup_errors.append(line.strip())
                 self.post_event(('log', line))
@@ -3206,7 +3257,7 @@ def gui(target_user, backup_session=None):
             dialog.focus_set()
 
         def prepare(self, full=False, profile=None, automatic=False, exam=None):
-            if self.busy or self.testing_environments or self.pending_network:
+            if self.busy or self.testing_environments or self.pending_network or self.waiting_for_internet:
                 return
             self.full_run_profile = None
             current_user = target_user or (pwd.getpwuid(os.getuid()).pw_name if os.getuid() != 0 else preparation_user(None))
@@ -3314,7 +3365,8 @@ def gui(target_user, backup_session=None):
             confirm = answers.get('confirm')
             if not selected or confirm is False or (confirm is None and not messagebox.askokcancel(title, prompt, parent=self.root)):
                 return
-            request = {'steps': selected, 'user': configuration_user, 'allow_stop': True, 'defer_network': defer_network}
+            request = {'steps': selected, 'user': configuration_user, 'allow_stop': True, 'defer_network': defer_network,
+                       'full_preparation': full}
             if 'exam-user' in selected and not new_exam_user:
                 choice = self.ask_topmost('Учётная запись Examen',
                     'Учётная запись Examen уже существует. Можно применить настройки поверх неё или создать чистый профиль. '
@@ -3341,6 +3393,7 @@ def gui(target_user, backup_session=None):
             self.preparation_answers = answers
             self.full_run_profile = None
             crypto_errors = []
+            crypto_download_errors = []
             backup_errors = []
             prepare_hardware = full or (automatic and (answers.get('printer') or answers.get('scanner')))
             self.backups_requested = False
@@ -3350,6 +3403,27 @@ def gui(target_user, backup_session=None):
 
             def done(code):
                 percent = self.completed_percent
+                if (code == CRYPTO_ARCHIVE_RETRY or crypto_download_errors) and code in (1, 2, CRYPTO_ARCHIVE_RETRY) and not self.stop_requested:
+                    def recovered(retry_code, errors, source):
+                        self.completed_percent = percent
+                        if retry_code == 0 and self.full_run_profile is not None:
+                            self.full_run_profile.crypto_installer_url = source if source.startswith('https://') else None
+                            self.save_full_answers()
+                        if errors:
+                            crypto_errors.extend(errors)
+                        elif retry_code == 1:
+                            crypto_errors.append('Установка КриптоПро не завершена. Подробности в журнале.')
+                        initial = 0 if code == CRYPTO_ARCHIVE_RETRY else code
+                        if retry_code in (0, 2):
+                            finish(1 if initial == 1 else max(initial, retry_code), percent)
+                        else:
+                            finish(retry_code, percent)
+
+                    self.retry_crypto_archive(crypto_download_errors, recovered)
+                    return
+                finish(code, percent)
+
+            def finish(code, percent):
                 if crypto_errors:
                     messagebox.showerror('КриптоПро', '\n'.join(crypto_errors), parent=self.root)
                 if backup_errors:
@@ -3388,7 +3462,8 @@ def gui(target_user, backup_session=None):
                 self.update_preparation_timer()
                 payload = json.dumps(request)
                 self.execute(f'{title}…', lambda: self.stream('app', 'prepare', payload, crypto_errors=crypto_errors,
-                                                               backup_errors=backup_errors),
+                                                               backup_errors=backup_errors,
+                                                               crypto_download_errors=crypto_download_errors),
                              done, True, determinate=True)
 
             def launch():
@@ -3764,27 +3839,57 @@ def gui(target_user, backup_session=None):
                 self.check_readiness()
 
         def restore_network(self):
+            if self.busy or self.checking or self.waiting_for_internet or self.finalizing_network or self.testing_environments:
+                return
             if not messagebox.askokcancel('Включить интернет', 'Восстановить настройки сети, сохранённые перед её отключением?',
                                           parent=self.root):
                 return
+            self.waiting_for_internet = True
+            self.update_readiness_labels()
 
             def restore():
-                code = self.stream('app', 'network-restore')
-                access = diagnostics.attempt(diagnostics.internet) if code == 0 else None
-                return code, access
+                try:
+                    return self.stream('app', 'network-restore')
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    self.post_event(('log', str(error)))
+                    return 1
 
-            def done(result):
-                code, access = result
-                self.action_done('Восстановление сети', code)
-                if access is not None:
-                    self.host_flags['network'] = False
-                    self.update_diagnostics('check-result', 'internet', access)
-                    message = ('Доступ к интернету восстановлен.' if access[0] is True else
-                               'Настройки сети восстановлены. Доступ к интернету пока не подтверждён.')
-                    self.status.set(message)
-                    messagebox.showinfo('Восстановление интернета', message, parent=self.root)
+            def done(code):
+                if code:
+                    self.waiting_for_internet = False
+                    self.update_readiness_labels()
+                    self.action_done('Восстановление сети', code, refresh_checks=False)
+                    return
+                self.host_flags['network'] = False
+                self.check_results['internet'] = None, 'Ожидание интернета…'
+                self.status.set('Настройки сети восстановлены. Ожидание интернета…')
+                self.update_readiness_labels()
+                self.probe_restored_internet()
 
             self.execute('Восстановление сети…', restore, done, True)
+
+        def probe_restored_internet(self):
+            if not self.waiting_for_internet or self.closing.is_set():
+                return
+
+            def work():
+                access = diagnostics.attempt(diagnostics.internet)
+                self.post_event(('internet-after-restore', access))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def finish_internet_probe(self, access):
+            if not self.waiting_for_internet or self.closing.is_set():
+                return
+            if access[0] is not True:
+                self.root.after(2000, self.probe_restored_internet)
+                return
+            self.waiting_for_internet = False
+            message = 'Доступ к интернету восстановлен.'
+            self.status.set(message)
+            self.append(message)
+            self.check_readiness(online=access)
+            messagebox.showinfo('Восстановление интернета', message, parent=self.root)
 
         def clock_offline(self):
             return bool(self.host_flags.get('network')) or self.check_results.get('internet', (None,))[0] is False

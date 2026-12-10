@@ -17,7 +17,7 @@ STATIONS = ('GIA09_PPE_MSK', 'GIA11_PPE', 'koge')
 REPOSITORY_HOST = 'repo.os.mos.ru'
 REPOSITORY_MARKER = f'http://{REPOSITORY_HOST}/mos13/.sync-marker'
 REPOSITORY_MAX_AGE_DAYS = 5
-SLEEP_MODES = ('AllowSuspend', 'AllowHibernation', 'AllowHybridSleep', 'AllowSuspendThenHibernate')
+HIBERNATION_MODES = ('AllowHibernation', 'AllowHybridSleep', 'AllowSuspendThenHibernate')
 TEST_PACKAGES = {'GNU C/C++': ('gcc', 'gcc-c++'), 'Python 3.11': ('python3.11', 'python3.11-idle'),
                  'Компилятор КуМир': ('kumir-all',), 'Компилятор PascalABC.NET': ('pascalabcnet',),
                  'КуМир': ('kumir-all',), 'PascalABC.NET': ('pascalabcnet',), 'Code::Blocks': ('codeblocks',),
@@ -121,19 +121,29 @@ def power_saving():
     for section, body in zip(parts[1::2], parts[2::2]):
         if section == 'Sleep':
             options.update(re.findall(r'^\s*(Allow\w+)\s*=\s*(\w+)\s*$', body, re.M))
-    if any(options.get(mode, '').lower() not in {'no', 'false', '0', 'off'} for mode in SLEEP_MODES):
-        return False, 'В systemd разрешён один или несколько режимов сна и гибернации.'
-    reader = shutil.which('kreadconfig5', path=printers.PATH)
+    if options.get('AllowSuspend', '').lower() in {'no', 'false', '0', 'off'}:
+        return False, 'В systemd отключён сон от батареи.'
+    if any(options.get(mode, '').lower() not in {'no', 'false', '0', 'off'} for mode in HIBERNATION_MODES):
+        return False, 'В systemd не подтверждено отключение гибернации и смешанных режимов.'
+    reader = shutil.which('kreadconfig5', path=printers.PATH) or shutil.which('kreadconfig6', path=printers.PATH)
     if not reader:
-        return None, 'Системные режимы выключены, проверка профилей KDE недоступна.'
-    for profile in ('AC', 'Battery', 'LowBattery'):
-        for group, expected in (('DPMSControl', {'-1', '0', 'absent'}), ('DimDisplay', {'absent'}),
-                                ('SuspendSession', {'0', 'absent'})):
-            value = printers.checked(reader, '--file', 'powermanagementprofilesrc', '--group', profile, '--group', group,
-                                     '--key', 'idleTime', '--default', 'absent').strip()
-            if value not in expected:
-                return False, f'В профиле KDE {profile} не подтверждено отключение {group}.'
-    return True, 'Сон и гибернация выключены в systemd. Во всех трёх профилях KDE отключены таймеры сна и экрана.'
+        return None, 'Проверка профилей KDE недоступна.'
+
+    def profile_value(profile, group, key, default=''):
+        return printers.checked(reader, '--file', 'powermanagementprofilesrc', '--group', profile, '--group', group,
+                                 '--key', key, '--default', default).strip()
+
+    for group, key, expected in (('DPMSControl', 'idleTime', {'-1', '0', ''}), ('DimDisplay', 'idleTime', {''}),
+                                 ('SuspendSession', 'idleTime', {'0', ''}), ('HandleButtonEvents', 'lidAction', {'0'})):
+        if profile_value('AC', group, key) not in expected:
+            return False, f'В профиле KDE питания от сети не подтверждено отключение {group}.'
+    for profile, label in (('Battery', 'от батареи'), ('LowBattery', 'при низком заряде')):
+        idle_time = profile_value(profile, 'SuspendSession', 'idleTime')
+        if (not re.fullmatch(r'[1-9][0-9]*', idle_time)
+                or profile_value(profile, 'SuspendSession', 'suspendType') != '1'
+                or profile_value(profile, 'HandleButtonEvents', 'lidAction') != '1'):
+            return False, f'В KDE не настроен сон {label}.'
+    return True, 'От сети сон и таймеры экрана отключены. От батареи включён сон по таймеру и при закрытии крышки.'
 
 
 def inventory():

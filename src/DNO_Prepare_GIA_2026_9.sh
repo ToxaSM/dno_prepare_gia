@@ -22,7 +22,7 @@ BACKUP_GIA_CONFIGS=true
 # Выполнять настройку системы через утилиту setup-gia-9? (true - ДА, false - НЕТ)
 RUN_SETUP_GIA_9=true
 
-# Отключить энергосбережение при питании от батареи (для ноутбуков)? (true - ДА, false - НЕТ)
+# Настроить режимы питания для экзамена (true - ДА, false - НЕТ).
 DISABLE_BATTERY_PM=true
 
 # Изменить имя ПК на случайное (mos-XXXXXX) и сбросить machine-id? (true - ДА, false - НЕТ)
@@ -154,20 +154,31 @@ apply_user_config() {
     mkdir -p -- "$config_dir" || return
 
     if [[ $phase == battery || $phase == power-saving ]]; then
-        echo '🔋 Настройка сна, затемнения и отключения экрана в KDE…'
-        local writer profile
-        local -a profiles=(Battery)
-        if [[ $phase == power-saving ]]; then profiles=(AC Battery LowBattery); fi
-        writer=$(command -v kwriteconfig6 || command -v kwriteconfig5) || return
-        for profile in "${profiles[@]}"; do
-            "$writer" --file powermanagementprofilesrc --group "$profile" --group DimDisplay --key idleTime --delete || return
-            "$writer" --file powermanagementprofilesrc --group "$profile" --group DPMSControl --key idleTime -- -1 || return
-            "$writer" --file powermanagementprofilesrc --group "$profile" --group SuspendSession --key idleTime 0 || return
-            "$writer" --file powermanagementprofilesrc --group "$profile" --group HandleButtonEvents --key lidAction 0 || return
-            if [[ $phase == battery ]]; then
-                "$writer" --file powermanagementprofilesrc --group "$profile" --group HandleButtonEvents --key powerButtonAction 0 || return
-            fi
+        echo '🔋 Настройка режимов питания в KDE…'
+        local writer profile idle_time profiles_config="$config_dir/powermanagementprofilesrc"
+        writer=$(command -v kwriteconfig5 || command -v kwriteconfig6) || return
+        if [[ $phase == power-saving ]]; then
+            "$writer" --file "$profiles_config" --group AC --group DimDisplay --key idleTime --delete || return
+            "$writer" --file "$profiles_config" --group AC --group DPMSControl --key idleTime -- -1 || return
+            "$writer" --file "$profiles_config" --group AC --group SuspendSession --key idleTime 0 || return
+            "$writer" --file "$profiles_config" --group AC --group HandleButtonEvents --key lidAction 0 || return
+        fi
+        for profile in Battery LowBattery; do
+            idle_time=3600000
+            [[ $profile != LowBattery ]] || idle_time=300000
+            "$writer" --file "$profiles_config" --group "$profile" --group SuspendSession --key idleTime "$idle_time" || return
+            "$writer" --file "$profiles_config" --group "$profile" --group SuspendSession --key suspendType 1 || return
+            "$writer" --file "$profiles_config" --group "$profile" --group SuspendSession --key suspendThenHibernate false || return
+            "$writer" --file "$profiles_config" --group "$profile" --group HandleButtonEvents --key lidAction 1 || return
         done
+        echo 'От батареи: сон после 60 минут простоя (5 минут при низком заряде) или при закрытии крышки.'
+        local power_bus="/run/user/$(id -u)/bus" power_service=org.kde.Solid.PowerManagement
+        if [[ -S $power_bus ]] && busctl --address="unix:path=$power_bus" --timeout=5s call "$power_service" \
+            /org/kde/Solid/PowerManagement "$power_service" refreshStatus >/dev/null 2>&1; then
+            echo 'Профили питания применены в текущем сеансе KDE.'
+        else
+            echo 'Профили питания вступят в силу при следующем входе в KDE.'
+        fi
         return 0
     fi
 
@@ -259,10 +270,11 @@ apply_user_config() {
     fi
 
     if [[ $automount == true ]]; then
-        echo '💾 Настройка автомонтирования известных устройств в KDE…'
-        local writer key kded_config=kded5rc helper volumes udi mounted windows_mounted=false
+        echo "💾 Настройка автомонтирования известных устройств в KDE для $(id -un)…"
+        local writer reader key kded_config=kded5rc helper volumes udi mounted windows_mounted=false
         local automount_config="$config_dir/kded_device_automounterrc"
-        writer=$(command -v kwriteconfig6 || command -v kwriteconfig5) || return
+        writer=$(command -v kwriteconfig5 || command -v kwriteconfig6) || return
+        reader=$(command -v "kreadconfig${writer: -1}") || return
         [[ $writer != */kwriteconfig6 ]] || kded_config=kded6rc
         helper=$(realpath -- "$(dirname -- "${BASH_SOURCE[0]}")/usb_automount.py") || return
         volumes=$(/usr/bin/python3 "$helper") || return
@@ -273,10 +285,8 @@ apply_user_config() {
             "${kded_call[@]}" unloadModule s device_automounter >/dev/null 2>&1 || true
         fi
 
-        # Stop using the separate USB automounter from 1.3.36.
-        local old_entry="$config_dir/autostart/dno-gia-usb.desktop"
-        if [[ -f $old_entry ]] && grep -Fxq 'Name=DNO GIA USB automount' "$old_entry"; then
-            rm -f -- "$old_entry" || return
+        local autostart_entry="$config_dir/autostart/dno-gia-usb.desktop"
+        if [[ -f $autostart_entry ]] && grep -Fxq 'Name=DNO GIA USB automount' "$autostart_entry"; then
             pkill -TERM -u "$(id -u)" -fx "/usr/bin/python3 $helper" || true
         fi
         while read -r udi mounted; do
@@ -286,15 +296,39 @@ apply_user_config() {
             done
             [[ $mounted != 1 ]] || windows_mounted=true
         done <<< "$volumes"
-        for key in AutomountEnabled AutomountOnLogin AutomountOnPlugin; do
-            "$writer" --file "$automount_config" --group General --key "$key" true || return
-        done
         "$writer" --file "$automount_config" --group General --key AutomountUnknownDevices false || return
+        for key in AutomountOnLogin AutomountOnPlugin AutomountEnabled; do
+            "$writer" --file "$automount_config" --group General --key "$key" true || return
+            if [[ $("$reader" --file "$automount_config" --group General --key "$key") != true ]]; then
+                echo "Не удалось подтвердить настройку KDE $key в $automount_config."
+                return 1
+            fi
+        done
         "$writer" --file "$config_dir/$kded_config" --group Module-device_automounter --key autoload true || return
+        mkdir -p -- "${autostart_entry%/*}" || return
+        printf '[Desktop Entry]\nType=Application\nName=DNO GIA Known USB automount\nExec=/usr/bin/python3 "%s" --watch\nOnlyShowIn=KDE;\nNoDisplay=true\n' \
+            "$helper" > "$autostart_entry" || return
+        if [[ -S $user_bus ]]; then
+            # KDED keeps the autoload settings in memory for the active session.
+            "${kded_call[@]}" setModuleAutoloading sb device_automounter true >/dev/null 2>&1 || true
+            local -a desktop_env=(env "XDG_RUNTIME_DIR=${user_bus%/*}" "DBUS_SESSION_BUS_ADDRESS=unix:path=$user_bus" "XDG_CONFIG_HOME=$config_dir")
+            if ! "${desktop_env[@]}" timeout 5s systemctl --user is-active --quiet dno-gia-usb-automount.service &&
+                ! "${desktop_env[@]}" timeout 5s systemd-run --user --unit=dno-gia-usb-automount --collect --quiet \
+                    --setenv="XDG_CONFIG_HOME=$config_dir" /usr/bin/python3 "$helper" --watch; then
+                echo 'Помощник автомонтирования запустится при следующем входе в KDE.'
+            fi
+        fi
         if [[ $windows_mounted == true ]]; then
             echo 'Внутренний раздел Windows уже смонтирован. Настройки вступят в силу после выхода и повторного входа в KDE.'
-        elif [[ -S $user_bus ]] && [[ $("${kded_call[@]}" loadModule s device_automounter 2>/dev/null) == 'b true' ]]; then
-            echo 'Автомонтирование известных устройств применено в текущем сеансе KDE.'
+        elif [[ -S $user_bus ]]; then
+            if [[ $("${kded_call[@]}" loadModule s device_automounter 2>/dev/null) == 'b true' ]] &&
+                [[ $("${kded_call[@]}" isModuleAutoloaded s device_automounter 2>/dev/null) == 'b true' ]] &&
+                [[ $("${kded_call[@]}" loadedModules 2>/dev/null) == *'"device_automounter"'* ]]; then
+                echo 'Автомонтирование известных устройств применено. Модуль KDE запущен.'
+            else
+                echo 'Настройки записаны, но KDE не подтвердил запуск модуля автомонтирования. Выйдите из сеанса KDE и войдите снова.'
+                return 1
+            fi
         else
             echo 'Автомонтирование известных устройств включится при следующем входе в KDE.'
         fi
@@ -347,7 +381,7 @@ declare -A STEP_FUNCTIONS=(
     [gia-configs]=backup_gia_configs
     [setup-gia-9]=configure_gia
     [battery]=configure_battery
-    [power-saving]=disable_power_saving
+    [power-saving]=configure_power_saving
     [machine-id]=reset_machine_identity
     [report]=report_packages
 )
@@ -447,15 +481,15 @@ create_ide_shortcuts()     { run_user_config ides     true false false false "$E
 create_extra_shortcuts()   { run_user_config extra    true false false false; }
 enable_automount()   { run_user_config desktop false false true  false; }
 backup_gia_configs() { run_user_config desktop false false false true "$EXAM_SCOPE"; }
-configure_battery()  { run_user_config battery false false false false; }
+configure_battery()  { configure_power_saving battery; }
 
-disable_power_saving() {
+configure_power_saving() {
     local config_dir=/etc/systemd/sleep.conf.d staged
     install -d -m 755 -- "$config_dir"
     staged=$(mktemp "$config_dir/.dno-gia.XXXXXXXX")
     cat > "$staged" <<'EOF'
 [Sleep]
-AllowSuspend=no
+AllowSuspend=yes
 AllowHibernation=no
 AllowHybridSleep=no
 AllowSuspendThenHibernate=no
@@ -464,9 +498,8 @@ EOF
         rm -f -- "$staged"
         return 1
     fi
-    echo 'Сон, гибернация и смешанные режимы отключены в systemd.'
-    run_user_config power-saving false false false false
-    echo 'Профили KDE перечитываются при следующем входе в сеанс.'
+    echo 'Обычный сон разрешён в systemd. Гибернация и смешанные режимы отключены.'
+    run_user_config "${1:-power-saving}" false false false false
 }
 
 ensure_wget() {

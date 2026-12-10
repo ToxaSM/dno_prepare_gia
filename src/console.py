@@ -135,6 +135,29 @@ def show_readiness(user=None, *, system=False, exams=None):
     return 0 if system or (crypto_ready and all(state is True for checks in results.values() for state, _ in checks.checks)) else 1
 
 
+def install_crypto_with_retry(report, path, url):
+    while True:
+        try:
+            return cryptopro_license.install_bundle(report, path=path, url=url)
+        except cryptopro_license.ArchiveSourceError as error:
+            print(f'Архив КриптоПро недоступен. {error}', flush=True)
+        while True:
+            try:
+                location = input('Укажите другую HTTPS-ссылку или путь к архиву. Enter — пропустить: ').strip()
+            except EOFError:
+                location = ''
+            if not location:
+                print('Установка КриптоПро пропущена.', flush=True)
+                return 2
+            try:
+                source = cryptopro_license.installer_source(location)
+            except ValueError as error:
+                print(error, flush=True)
+            else:
+                path, url = source.get('cryptopro_installer_path'), source.get('cryptopro_installer_url')
+                break
+
+
 def prepare(args, run_preparation, action_names, conditional, choose_user, *, scope=None, scope_actions=None):
     if os.geteuid() != 0:
         raise RuntimeError('Запустите консольную подготовку через sudo.')
@@ -196,7 +219,8 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
     if user and 'exam-user' not in selected:
         history_path(user)
     defer_network = 'network-disable' in selected
-    request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True}
+    request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True,
+               'full_preparation': full}
     if 'exam-user' in selected and setup_actions.exam_user_exists() and sys.stdin.isatty():
         try:
             answer = input('Examen уже существует. Введите 1, чтобы настроить поверх, '

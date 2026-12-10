@@ -2,6 +2,7 @@
 
 import gzip
 import hashlib
+from http.client import HTTPException
 import io
 import os
 from pathlib import Path
@@ -152,6 +153,10 @@ class InstallerRedirect(HTTPRedirectHandler):
         return super().redirect_request(request, fp, code, message, headers, installer_url(newurl))
 
 
+class ArchiveSourceError(RuntimeError):
+    """The selected source did not provide a usable installer archive."""
+
+
 def download_installer(url):
     url = installer_url(url)
     try:
@@ -159,13 +164,13 @@ def download_installer(url):
         with build_opener(InstallerRedirect()).open(request, timeout=20) as response:
             data = response.read(ARCHIVE_LIMIT + 1)
     except HTTPError as error:
-        raise RuntimeError(f'Сервер не предоставил архив КриптоПро. HTTP {error.code}.') from None
-    except (URLError, OSError, ValueError):
-        raise RuntimeError('Не удалось скачать архив КриптоПро по HTTPS.') from None
+        raise ArchiveSourceError(f'Сервер не предоставил архив КриптоПро. HTTP {error.code}.') from None
+    except (URLError, OSError, ValueError, HTTPException):
+        raise ArchiveSourceError('Не удалось скачать архив КриптоПро по HTTPS.') from None
     if len(data) > ARCHIVE_LIMIT:
-        raise ValueError('Архив установки должен быть размером до 32 МиБ.')
+        raise ArchiveSourceError('Архив установки должен быть размером до 32 МиБ.')
     if not data.startswith(b'\x1f\x8b'):
-        raise ValueError('По ссылке получен файл другого формата. Нужна прямая ссылка на архив TAR.GZ.')
+        raise ArchiveSourceError('По ссылке получен файл другого формата. Нужна прямая ссылка на архив TAR.GZ.')
     return io.BytesIO(data)
 
 
@@ -223,15 +228,18 @@ def install_bundle(report, *, path=None, url=None):
     try:
         source = download_installer(url) if url else os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb')
     except OSError:
-        raise RuntimeError('Не удалось открыть архив КриптоПро.') from None
+        raise ArchiveSourceError('Не удалось открыть архив КриптоПро.') from None
     with source, tempfile.TemporaryDirectory(prefix='dno-cryptopro-') as folder:
         if path is not None:
             metadata = os.fstat(source.fileno())
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > ARCHIVE_LIMIT:
-                raise ValueError('Выберите обычный архив КриптоПро размером до 32 МиБ.')
+                raise ArchiveSourceError('Выберите обычный архив КриптоПро размером до 32 МиБ.')
         report(1, 'Проверка комплекта RPM КриптоПро')
         destination = Path(folder)
-        key = from_install_archive(source, destination)
+        try:
+            key = from_install_archive(source, destination)
+        except ValueError as error:
+            raise ArchiveSourceError(str(error)) from None
         packages = {name: str(destination / f'{name}-{version}.rpm') for name, version, _ in RPM_PACKAGES}
         with printers.locked():
             report(2, 'Установка пакетов КриптоПро')
