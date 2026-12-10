@@ -39,6 +39,7 @@ class Profile:
     crypto_installer_url: str = field(default=None, repr=False)
     autologin_user: str = None
     exam_scope: str = None
+    manual_system_backup: bool = None
 
 
 class HTTPSRedirect(HTTPRedirectHandler):
@@ -96,8 +97,12 @@ def read(source):
     if scope is not None and (mode == 'manual' or scope not in (
             'written-9', 'written-11', 'written-both', 'computer-9', 'computer-11', 'computer-both')):
         raise ValueError('Неизвестный вид экзамена в профиле полной подготовки.')
+    manual_system_backup = value.get('manual_system_backup')
+    if manual_system_backup is not None and type(manual_system_backup) is not bool:
+        raise ValueError('Параметр системной копии ручной настройки должен иметь значение true или false.')
     return Profile(tuple(dict.fromkeys(actions)), answers, password, mode=mode,
-                   crypto_installer_url=installer, autologin_user=autologin, exam_scope=scope)
+                   crypto_installer_url=installer, autologin_user=autologin, exam_scope=scope,
+                   manual_system_backup=manual_system_backup)
 
 
 def write(path, profile):
@@ -109,6 +114,8 @@ def write(path, profile):
         data['exam_scope'] = profile.exam_scope
     if profile.answers:
         data['answers'] = profile.answers
+    if profile.manual_system_backup is not None:
+        data['manual_system_backup'] = profile.manual_system_backup
     if profile.password_hash:
         data['examen_password_hash'] = profile.password_hash
     if profile.crypto_installer_url:

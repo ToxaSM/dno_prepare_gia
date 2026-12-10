@@ -2,7 +2,7 @@
 """Local graphical launcher for GIA preparation on MOS Desktop."""
 
 from configparser import Error as ConfigError, RawConfigParser
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from getpass import getuser
 import logging
@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.42'
+APP_VERSION = '1.3.43'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -160,6 +160,7 @@ PREPARATION_STEP_LABELS = {**PREPARATION_ACTIONS,
 EXAM_MODES = {'written': 'письменным экзаменам', 'computer': 'компьютерным экзаменам'}
 EXAM_CHOICES = {'9': 'ГИА-9', '11': 'ГИА-11', 'both': 'Оба экзамена'}
 SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
+PREPARATION_CHOICES = {None: 'Спросить', True: 'Да', False: 'Нет'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
 CRYPTO_ARCHIVE_RETRY = 5
 CRYPTO_ARCHIVE_ERROR = 'Ошибка получения архива КриптоПро:'
@@ -1593,6 +1594,14 @@ def gui(target_user, backup_session=None):
             ttk.Label(tab, text='Ручная настройка', style='Title.TLabel').pack(anchor='w', pady=(0, 10))
             controls = ttk.Frame(tab, padding=(0, 7, 0, 0))
             controls.pack(side='bottom', fill='x')
+            backup = ttk.Frame(controls)
+            backup.pack(fill='x', pady=(0, 6))
+            ttk.Label(backup, text='Создать системную резервную копию').pack(side='left', padx=(0, 8))
+            self.manual_backup = tk.StringVar(value=PREPARATION_CHOICES[None])
+            choice = ttk.Combobox(backup, textvariable=self.manual_backup, values=tuple(PREPARATION_CHOICES.values()),
+                                  state='readonly', width=10)
+            choice.pack(side='left')
+            choice.bind('<<ComboboxSelected>>', lambda _event: self.manual_selection_changed())
             self.start_selected = ttk.Button(controls, text='Выполнить выбранное', command=self.prepare,
                                              style='Action.TButton')
             self.start_selected.pack(fill='x', pady=(0, 6))
@@ -1635,12 +1644,17 @@ def gui(target_user, backup_session=None):
             return [key for key in self.manual_selection()
                     if key not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[key])]
 
+        def manual_backup_choice(self):
+            selected = self.manual_backup.get()
+            return None if selected == PREPARATION_CHOICES[None] else selected == PREPARATION_CHOICES[True]
+
         def current_profile(self):
             return preparation_profile.Profile(tuple(self.manual_selection()), self.profile_answers.copy(),
                                                self.exam_password,
                                                crypto_installer_url=self.profile_crypto_installer_url,
                                                autologin_user=self.profile_autologin_user,
-                                               exam_scope=self.profile_exam_scope)
+                                               exam_scope=self.profile_exam_scope,
+                                               manual_system_backup=self.manual_backup_choice())
 
         def apply_profile(self, profile):
             self.profile_answers = profile.answers.copy()
@@ -1649,6 +1663,7 @@ def gui(target_user, backup_session=None):
             self.profile_crypto_installer_url = profile.crypto_installer_url
             self.profile_autologin_user = profile.autologin_user
             self.manual_autologin_user = None
+            self.manual_backup.set(PREPARATION_CHOICES[profile.manual_system_backup])
             self.set_manual_selection(profile.actions)
 
         def manual_autologin_changed(self):
@@ -1676,7 +1691,7 @@ def gui(target_user, backup_session=None):
                                                 parent=parent)
             if path:
                 try:
-                    preparation_profile.write(Path(path), profile)
+                    preparation_profile.write(Path(path), replace(profile, manual_system_backup=None))
                 except (OSError, ValueError) as error:
                     messagebox.showerror('Не удалось сохранить профиль', str(error), parent=parent)
                 else:
@@ -1712,6 +1727,14 @@ def gui(target_user, backup_session=None):
             if 'cryptopro' not in selections:
                 profile.crypto_installer_url = None
             if selections:
+                backup = profile.manual_system_backup
+                if backup is None:
+                    backup = messagebox.askyesnocancel(
+                        'Профиль ручной подготовки', 'Создать системную резервную копию перед запуском этого профиля?\n\n'
+                        'Да — создать копию. Нет — запустить подготовку без неё.', parent=self.root)
+                    if backup is None:
+                        return
+                profile.answers['system_backup'] = backup
                 reboot = messagebox.askyesnocancel('Профиль ручной подготовки',
                                                     preparation_profile.QUESTIONS['reboot'] + '?', parent=self.root)
                 if reboot is None:
@@ -1728,14 +1751,18 @@ def gui(target_user, backup_session=None):
                     manual_login = None
                     if profile.password_hash is None:
                         profile.password_hash = self.exam_password
-                    if profile.mode == 'manual':
+                    if profile.mode == 'manual' or (profile.mode is None and profile.exam_scope is None):
                         if profile.answers.get('autologin') is False:
                             profile.actions = tuple(step for step in profile.actions if step != 'autologin')
                         else:
                             manual_login = profile.autologin_user
+                        profile.manual_system_backup = profile.answers.get('system_backup')
+                        profile.mode = None
                         profile.answers = self.profile_answers
                         profile.autologin_user = self.profile_autologin_user
                         profile.exam_scope = self.profile_exam_scope
+                    else:
+                        profile.manual_system_backup = self.manual_backup_choice()
                     preparation_profile.write(self.manual_profile_path, profile)
                 except (OSError, ValueError) as error:
                     messagebox.showerror('Не удалось загрузить профиль', str(error), parent=self.root)
@@ -1755,7 +1782,7 @@ def gui(target_user, backup_session=None):
             dialog.grab_set()
             panel = ttk.Frame(dialog, padding=14)
             panel.pack(fill='both', expand=True)
-            choices = {True: 'Да', False: 'Нет', None: 'Спросить'}
+            choices = PREPARATION_CHOICES
             answers = {}
             for row, (key, title) in enumerate(preparation_profile.QUESTIONS.items()):
                 ttk.Label(panel, text=title).grid(row=row, column=0, sticky='w', padx=(0, 10), pady=3)
@@ -3272,6 +3299,8 @@ def gui(target_user, backup_session=None):
             overrides = profile is not None
             profile = profile or self.current_profile()
             answers = profile.answers.copy() if full or overrides else {}
+            if not full and not overrides and profile.manual_system_backup is not None:
+                answers['system_backup'] = profile.manual_system_backup
             if full and exam is None and profile.exam_scope:
                 exam = tuple(profile.exam_scope.split('-', 1))
             if exam and exam[0] == 'computer':
@@ -3551,6 +3580,7 @@ def gui(target_user, backup_session=None):
             if profile is None:
                 return
             profile.answers.update(decisions)
+            profile.manual_system_backup = self.manual_backup_choice()
             try:
                 preparation_profile.write(self.manual_profile_path, profile)
             except (OSError, ValueError) as error:
