@@ -37,11 +37,11 @@ STATION_SHORTCUTS=(GIA09_PPE_MSK GIA11_PPE 'koge|Koge')
 IDE_SHORTCUTS=(codeblocks 'PascalABCNETLinux|pascalabcnet' 'idle3.11|idle3' wing-101
                'pycharm-community|jetbrains-pycharm-ce' 'vscode|code|com.visualstudio.code'
                'dno-exam-eclipse|eclipse|org.eclipse.Java' kumir2-classic basic256)
-EXTRA_SHORTCUTS=(libreoffice-writer libreoffice-calc libreoffice-impress 'mc|midnight-commander'
-                 'chromium-browser|chromium|org.chromium.Chromium'
-                 'firefox|mozilla-firefox|org.mozilla.firefox|firefox-esr'
-                 'ru.yandex.desktop.browser|yandex-browser|yandex-browser-stable'
-                 'org.kde.ark|ark|ark5' 'arc-browser|company.thebrowser.Arc|net.arc.Arc|arc'
+EXAM_DESKTOP_SHORTCUTS=(libreoffice-writer libreoffice-calc libreoffice-impress 'mc|midnight-commander'
+                        'chromium-browser|chromium|org.chromium.Chromium'
+                        'firefox|mozilla-firefox|org.mozilla.firefox|firefox-esr'
+                        'ru.yandex.desktop.browser|yandex-browser|yandex-browser-stable' 'org.kde.ark|ark|ark5')
+EXTRA_SHORTCUTS=("${EXAM_DESKTOP_SHORTCUTS[@]}" dno-gia 'arc-browser|company.thebrowser.Arc|net.arc.Arc|arc'
                  mos-usb-repair 'org.kde.kamoso|kamoso')
 
 # Ссылки на файлы
@@ -212,7 +212,7 @@ apply_user_config() {
             )
             case $phase in
                 stations) apps=("${station_apps[@]}") ;;
-                ides) apps=("${IDE_SHORTCUTS[@]}") ;;
+                ides) apps=("${IDE_SHORTCUTS[@]}" "${EXAM_DESKTOP_SHORTCUTS[@]}") ;;
                 extra) apps=("${EXTRA_SHORTCUTS[@]}") ;;
                 *) apps=("${GIA_APPS[@]}") ;;
             esac
@@ -251,7 +251,8 @@ apply_user_config() {
                     terminal_shortcut "$desktop" dno-gia-java-jdk 'Java JDK (JShell)' "$executable" java || return
                     found=true
                 fi
-            elif [[ $phase == extra ]]; then
+            fi
+            if [[ $phase == ides || $phase == extra ]]; then
                 copy_office_shortcuts "$desktop" "${application_dirs[@]}" || return
                 if [[ ! -e $desktop/mc.desktop && ! -e $desktop/midnight-commander.desktop ]]; then
                     executable=$(command -v mc || true)
@@ -261,7 +262,7 @@ apply_user_config() {
                     fi
                 fi
             fi
-            [[ $found == true || $phase == extra ]] || echo 'Установленные приложения с ярлыками для этой группы не найдены.'
+            [[ $found == true || $phase == ides || $phase == extra ]] || echo 'Установленные приложения с ярлыками для этой группы не найдены.'
         fi
         target=/usr/local/share/applications/dno-gia.desktop
         if [[ $phase == desktop && -f $target && ! -e $desktop/dno-gia.desktop && ! -L $desktop/dno-gia.desktop ]]; then

@@ -46,7 +46,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.4.1'
+APP_VERSION = '1.4.2'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -84,11 +84,11 @@ PREPARATION_GROUPS = (
     ('Подготовка к ГИА', (
         ('station-gia9', 'Установить станции ГИА-9'),
         ('station-gia11', 'Установить станции ГИА-11'),
-        ('software-gia9', 'Установить ПО для ГИА-9'),
-        ('software-gia11', 'Установить ПО для ГИА-11'),
+        ('software-gia9', 'Установить ПО для КОГЭ'),
+        ('software-gia11', 'Установить ПО для КЕГЭ'),
         ('cryptopro', 'Установить КриптоПРО'),
         ('shortcuts-stations', 'Создать ярлыки станций ГИА'),
-        ('shortcuts-ides', 'Создать ярлыки сред программирования'),
+        ('shortcuts-ides', 'Создать ярлыки для компьютерного экзамена'),
     )),
     ('Прочее', (
         ('usb-repair', 'Установить программу для восстановления флешек (mos-usb-repair)'),
@@ -142,11 +142,14 @@ ACTION_HELP = {
     'shortcuts-stations': 'Добавляет на рабочий стол выбранного пользователя ярлыки установленных станций '
                           'GIA09_PPE_MSK, GIA11_PPE и koge.',
     'shortcuts-ides': 'Добавляет ярлыки доступных Code::Blocks, PascalABC.NET, IDLE, Wing, PyCharm, VS Code, '
-                      'Eclipse, КуМир Стандарт и BASIC-256. Для Java JDK создаёт ярлык JShell с открытием терминала.',
+                      'Eclipse, КуМир Стандарт и BASIC-256. Для Java JDK создаёт ярлык JShell с открытием терминала. '
+                      'Также добавляет LibreOffice, МойОфис, редакторы Р7-Офис, Firefox, Chromium, Яндекс Браузер, '
+                      'архиватор Ark и Midnight Commander. Существующие ярлыки пропускает.',
     'usb-repair': 'Устанавливает через DNF пакет mos-usb-repair для восстановления флешек.',
     'webcam-recorder': 'Устанавливает через DNF пакет kamoso для записи с веб-камеры.',
     'shortcuts-extra': 'Копирует ярлыки доступных офисных приложений, включая LibreOffice, МойОфис и редактор Р7, '
-                       'а также браузеров, архиватора и утилит. Существующие ярлыки пропускает.',
+                       'а также браузеров, архиватора, утилит и приложения «Подготовка ПК к ГИА 2027». '
+                       'Существующие ярлыки пропускает.',
     'refind': 'Сохраняет копию конфигурации rEFInd и выбирает запись MOS OS для запуска по умолчанию.',
     'google-key': 'Если установлен Google Chrome, загружает ключ подписи Google из официального источника '
                   'и импортирует его в RPM.',
@@ -1662,11 +1665,23 @@ def gui(target_user, backup_session=None):
             participant_card = ttk.Frame(ready_panel, padding=(15, 12), style='Card.TFrame')
             participant_card.pack(fill='x', pady=(10, 0))
             ttk.Label(participant_card, text='Компьютерный ГИА', style='CardTitle.TLabel').pack(anchor='w', pady=(0, 6))
-            self.next_participant = ttk.Button(participant_card, text='Подготовить к новому участнику\nкомпьютерного экзамена',
-                                               command=self.prepare_participant, style='PanelAction.TButton')
+            participant_style = ttk.Style(self.root)
+            participant_button_styles = ('Participant.PanelAction.TButton', 'Participant.Panel.TButton')
+            for name in participant_button_styles:
+                participant_style.configure(name, anchor='center', justify='center', wraplength=300)
+            self.next_participant = ttk.Button(participant_card, text='Подготовить к новому участнику компьютерного экзамена',
+                                               command=self.prepare_participant, style=participant_button_styles[0])
             self.next_participant.pack(fill='x', pady=(0, 5))
             ttk.Button(participant_card, text='Восстановить старого участника', command=self.open_participant_copies,
-                       style='Panel.TButton').pack(fill='x')
+                       style=participant_button_styles[1]).pack(fill='x')
+
+            def fit_participant_buttons(event):
+                wrap = max(1, event.width - 26)
+                if int(participant_style.lookup(participant_button_styles[0], 'wraplength')) != wrap:
+                    for name in participant_button_styles:
+                        participant_style.configure(name, wraplength=wrap)
+
+            self.next_participant.bind('<Configure>', fit_participant_buttons)
 
             layout = None
 
@@ -1745,19 +1760,18 @@ def gui(target_user, backup_session=None):
             ttk.Label(tab, text='Ручная настройка', style='Title.TLabel').pack(anchor='w', pady=(0, 10))
             controls = ttk.Frame(tab, padding=(0, 7, 0, 0))
             controls.pack(side='bottom', fill='x')
-            backup = ttk.Frame(controls)
-            backup.pack(fill='x', pady=(0, 6))
-            ttk.Label(backup, text='Создать системную резервную копию').pack(side='left', padx=(0, 8))
-            self.manual_backup = tk.StringVar(value=PREPARATION_CHOICES[None])
-            choice = ttk.Combobox(backup, textvariable=self.manual_backup, values=tuple(PREPARATION_CHOICES.values()),
-                                  state='readonly', width=10)
-            choice.pack(side='left')
-            choice.bind('<<ComboboxSelected>>', lambda _event: self.manual_selection_changed())
+            self.manual_backup = tk.BooleanVar(value=True)
             self.start_selected = ttk.Button(controls, text='Выполнить выбранное', command=self.prepare,
                                              style='Action.TButton')
             self.start_selected.pack(fill='x', pady=(0, 6))
-            ttk.Button(controls, text='Сохранить профиль…', command=self.save_manual_profile).pack(side='left', padx=(0, 6))
-            ttk.Button(controls, text='Загрузить профиль…', command=self.import_manual_profile).pack(side='left')
+            profile_controls = ttk.Frame(controls)
+            profile_controls.pack(fill='x')
+            self.clear_manual = ttk.Button(profile_controls, text='Снять все выделения', command=self.clear_manual_selection)
+            self.pack_action_rows(profile_controls, (
+                ttk.Button(profile_controls, text='Сохранить профиль…', command=self.save_manual_profile),
+                ttk.Button(profile_controls, text='Загрузить профиль…', command=self.import_manual_profile),
+                self.clear_manual,
+            ))
             self.vars = {}
             self.option_buttons = {}
             viewport, groups = self.scrollable_page(tab)
@@ -1765,6 +1779,9 @@ def gui(target_user, backup_session=None):
                 group = ttk.Frame(groups, padding=(12, 9), style='Card.TFrame')
                 group.pack(fill='x', pady=(0, 6))
                 ttk.Label(group, text=name, style='CardTitle.TLabel').pack(anchor='w', pady=(0, 5))
+                if name == 'Основные':
+                    ttk.Checkbutton(group, text=preparation_profile.QUESTIONS['system_backup'],
+                                    variable=self.manual_backup, command=self.manual_selection_changed).pack(anchor='w', pady=(1, 5))
                 for key, title in actions:
                     self.vars[key] = tk.BooleanVar()
                     option = ttk.Frame(group, style='Card.TFrame')
@@ -1788,6 +1805,11 @@ def gui(target_user, backup_session=None):
             for key, variable in self.vars.items():
                 variable.set(key in actions)
 
+        def clear_manual_selection(self):
+            self.set_manual_selection(())
+            self.manual_backup.set(False)
+            self.manual_autologin_changed()
+
         def manual_selection(self):
             return [key for key, variable in self.vars.items() if variable.get()]
 
@@ -1795,17 +1817,13 @@ def gui(target_user, backup_session=None):
             return [key for key in self.manual_selection()
                     if key not in CONDITIONAL_ACTIONS or self.host_flags.get(CONDITIONAL_ACTIONS[key])]
 
-        def manual_backup_choice(self):
-            selected = self.manual_backup.get()
-            return None if selected == PREPARATION_CHOICES[None] else selected == PREPARATION_CHOICES[True]
-
         def current_profile(self):
             return preparation_profile.Profile(tuple(self.manual_selection()), self.profile_answers.copy(),
                                                self.exam_password,
                                                crypto_installer_url=self.profile_crypto_installer_url,
                                                autologin_user=self.profile_autologin_user,
                                                exam_scope=self.profile_exam_scope,
-                                               manual_system_backup=self.manual_backup_choice(),
+                                               manual_system_backup=self.manual_backup.get(),
                                                manual_answers=self.manual_answers.copy(),
                                                manual_autologin_user=self.manual_autologin_user)
 
@@ -1817,7 +1835,7 @@ def gui(target_user, backup_session=None):
             self.profile_autologin_user = profile.autologin_user
             self.manual_answers = profile.manual_answers.copy()
             self.manual_autologin_user = profile.manual_autologin_user
-            self.manual_backup.set(PREPARATION_CHOICES[profile.manual_system_backup])
+            self.manual_backup.set(profile.manual_system_backup is not False)
             self.set_manual_selection(profile.actions)
 
         def manual_autologin_changed(self):
@@ -1880,7 +1898,8 @@ def gui(target_user, backup_session=None):
             questions = (('machine-id', 'rename'), ('exam-user', 'exam_user'),
                          ('software-gia11', 'replace_yandex'), ('autologin', 'autologin'),
                          ('network-disable', 'network'))
-            defaults = {'system_backup': profile.manual_system_backup is not False, 'reboot': False}
+            defaults = {} if profile.manual_system_backup else {'system_backup': False}
+            defaults['reboot'] = False
             defaults.update((key, key in ('rename', 'exam_user') or (key == 'autologin' and bool(self.manual_autologin_user)))
                             for step, key in questions if step in selections)
             for row, (key, default) in enumerate(defaults.items()):
@@ -1913,6 +1932,7 @@ def gui(target_user, backup_session=None):
             def save():
                 try:
                     profile.answers = {key: value.get() == labels[True] for key, value in answers.items()}
+                    profile.answers.setdefault('system_backup', True)
                     profile.autologin_user = (setup_actions.autologin_name(user.get().strip())
                                               if profile.answers.get('autologin') else None)
                     profile.password_hash = None
@@ -1963,7 +1983,7 @@ def gui(target_user, backup_session=None):
                         profile.autologin_user = self.profile_autologin_user
                         profile.exam_scope = self.profile_exam_scope
                     else:
-                        profile.manual_system_backup = self.manual_backup_choice()
+                        profile.manual_system_backup = self.manual_backup.get()
                         profile.manual_answers = self.manual_answers.copy()
                         profile.manual_autologin_user = self.manual_autologin_user
                     preparation_profile.write(self.manual_profile_path, profile)
@@ -2740,7 +2760,7 @@ def gui(target_user, backup_session=None):
                 raise RuntimeError(result.stderr.strip() or 'Операция с резервными копиями отменена.')
             return json.loads(result.stdout)
 
-        def choose_system_backup(self, estimate, allow_skip, keep_one=None):
+        def choose_system_backup(self, estimate, allow_skip, keep_one=None, *, confirmed=False):
             ext4 = estimate['kind'] == 'ext4'
             detail = (estimate.get('problem') or (ext4_backups.estimate_message(estimate) if ext4 else
                       'Сохранить снимки Btrfs системы (/) и /home?'))
@@ -2757,13 +2777,13 @@ def gui(target_user, backup_session=None):
                 if not allow_skip:
                     messagebox.showwarning('Системная копия', message, parent=self.root)
                 return None
-            if allow_skip:
+            if not confirmed and allow_skip:
                 choice = messagebox.askyesnocancel('Системная копия', detail + '\n\nДа — создать копию. Нет — продолжить без неё.',
                                                     parent=self.root)
                 if choice is not True:
                     return {'system_backup': False} if choice is False else None
-            elif ext4 and not messagebox.askokcancel('Системная копия', detail + '\n\nСоздать файловый архив?',
-                                                       parent=self.root):
+            elif not confirmed and ext4 and not messagebox.askokcancel('Системная копия', detail + '\n\nСоздать файловый архив?',
+                                                                         parent=self.root):
                 return None
             if ext4 and estimate['large'] and keep_one is None:
                 keep_one = messagebox.askyesno('Хранение системных копий',
@@ -3005,6 +3025,7 @@ def gui(target_user, backup_session=None):
                 restore.configure(state='normal' if not blocked and tree.selection() and os.geteuid() != 0 else 'disabled')
             self.start_selected.configure(state='normal' if not preparing_blocked and self.available_manual_selection()
                                           else 'disabled')
+            self.clear_manual.configure(state='normal' if self.manual_selection() or self.manual_backup.get() else 'disabled')
             participant_selected = bool(self.participant_tree.selection())
             self.next_participant.configure(state='disabled' if preparing_blocked else 'normal')
             self.participant_template_button.configure(state='disabled' if preparing_blocked else 'normal')
@@ -3796,7 +3817,7 @@ def gui(target_user, backup_session=None):
             overrides = profile is not None
             profile = profile or self.current_profile()
             answers = profile.answers.copy() if full or overrides else profile.manual_answers.copy()
-            if not full and not overrides and profile.manual_system_backup is not None:
+            if not full and not overrides:
                 answers['system_backup'] = profile.manual_system_backup
             if full and exam is None and profile.exam_scope:
                 exam = tuple(profile.exam_scope.split('-', 1))
@@ -4036,7 +4057,10 @@ def gui(target_user, backup_session=None):
                             self.append(ext4_backups.estimate_message(estimate))
                         choice = {'system_backup': True, 'keep_one_backup': answers.get('keep_one_backup') is True}
                     else:
-                        choice = self.choose_system_backup(estimate, True, answers.get('keep_one_backup'))
+                        confirmed = not full and not overrides and requested is True
+                        if confirmed and estimate['kind'] == 'ext4':
+                            self.append(ext4_backups.estimate_message(estimate))
+                        choice = self.choose_system_backup(estimate, True, answers.get('keep_one_backup'), confirmed=confirmed)
                     if choice is None:
                         self.status.set('Подготовка отменена.')
                         return
@@ -4077,7 +4101,7 @@ def gui(target_user, backup_session=None):
             if profile is None:
                 return
             profile.answers.update(decisions)
-            profile.manual_system_backup = self.manual_backup_choice()
+            profile.manual_system_backup = self.manual_backup.get()
             profile.manual_answers = self.manual_answers.copy()
             profile.manual_autologin_user = self.manual_autologin_user
             try:
