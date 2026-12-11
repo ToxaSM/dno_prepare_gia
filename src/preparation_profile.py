@@ -40,6 +40,8 @@ class Profile:
     autologin_user: str = None
     exam_scope: str = None
     manual_system_backup: bool = None
+    manual_answers: dict = field(default_factory=dict)
+    manual_autologin_user: str = None
 
 
 class HTTPSRedirect(HTTPRedirectHandler):
@@ -78,9 +80,11 @@ def read(source):
     if not isinstance(actions, list) or any(not isinstance(item, str) for item in actions):
         raise ValueError('Список действий профиля должен быть массивом строк.')
     answers = value.get('answers', {})
-    if not isinstance(answers, dict) or any(key not in QUESTIONS or type(answer) is not bool
-                                          for key, answer in answers.items()):
-        raise ValueError('Ответы профиля должны содержать известные параметры со значениями true или false.')
+    manual_answers = value.get('manual_answers', {})
+    for fields in (answers, manual_answers):
+        if not isinstance(fields, dict) or any(key not in QUESTIONS or type(answer) is not bool
+                                               for key, answer in fields.items()):
+            raise ValueError('Ответы профиля должны содержать известные параметры со значениями true или false.')
     password = value.get('examen_password_hash')
     if password is not None and not setup_actions.valid_exam_password_hash(password):
         raise ValueError('Профиль содержит некорректный хеш пароля Examen.')
@@ -93,6 +97,9 @@ def read(source):
     autologin = value.get('autologin_user')
     if autologin is not None:
         autologin = setup_actions.autologin_name(autologin)
+    manual_autologin = value.get('manual_autologin_user')
+    if manual_autologin is not None:
+        manual_autologin = setup_actions.autologin_name(manual_autologin)
     scope = value.get('exam_scope')
     if scope is not None and (mode == 'manual' or scope not in (
             'written-9', 'written-11', 'written-both', 'computer-9', 'computer-11', 'computer-both')):
@@ -102,7 +109,8 @@ def read(source):
         raise ValueError('Параметр системной копии ручной настройки должен иметь значение true или false.')
     return Profile(tuple(dict.fromkeys(actions)), answers, password, mode=mode,
                    crypto_installer_url=installer, autologin_user=autologin, exam_scope=scope,
-                   manual_system_backup=manual_system_backup)
+                   manual_system_backup=manual_system_backup, manual_answers=manual_answers,
+                   manual_autologin_user=manual_autologin)
 
 
 def write(path, profile):
@@ -116,6 +124,10 @@ def write(path, profile):
         data['answers'] = profile.answers
     if profile.manual_system_backup is not None:
         data['manual_system_backup'] = profile.manual_system_backup
+    if profile.manual_answers:
+        data['manual_answers'] = profile.manual_answers
+    if profile.manual_autologin_user is not None:
+        data['manual_autologin_user'] = setup_actions.autologin_name(profile.manual_autologin_user)
     if profile.password_hash:
         data['examen_password_hash'] = profile.password_hash
     if profile.crypto_installer_url:

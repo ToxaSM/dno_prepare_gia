@@ -44,7 +44,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.43'
+APP_VERSION = '1.3.44'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -890,6 +890,7 @@ def gui(target_user, backup_session=None):
             self.profile_exam_scope = None
             self.profile_crypto_installer_url = None
             self.profile_autologin_user = None
+            self.manual_answers = {}
             self.manual_autologin_user = None
             self.preparation_answers = {}
             self.full_run_profile = None
@@ -1654,7 +1655,9 @@ def gui(target_user, backup_session=None):
                                                crypto_installer_url=self.profile_crypto_installer_url,
                                                autologin_user=self.profile_autologin_user,
                                                exam_scope=self.profile_exam_scope,
-                                               manual_system_backup=self.manual_backup_choice())
+                                               manual_system_backup=self.manual_backup_choice(),
+                                               manual_answers=self.manual_answers.copy(),
+                                               manual_autologin_user=self.manual_autologin_user)
 
         def apply_profile(self, profile):
             self.profile_answers = profile.answers.copy()
@@ -1662,11 +1665,13 @@ def gui(target_user, backup_session=None):
             self.exam_password = profile.password_hash
             self.profile_crypto_installer_url = profile.crypto_installer_url
             self.profile_autologin_user = profile.autologin_user
-            self.manual_autologin_user = None
+            self.manual_answers = profile.manual_answers.copy()
+            self.manual_autologin_user = profile.manual_autologin_user
             self.manual_backup.set(PREPARATION_CHOICES[profile.manual_system_backup])
             self.set_manual_selection(profile.actions)
 
         def manual_autologin_changed(self):
+            self.manual_answers.pop('autologin', None)
             self.manual_autologin_user = None
             if self.vars['autologin'].get():
                 self.manual_autologin_user = self.choose_autologin_user(self.vars['exam-user'].get())
@@ -1691,12 +1696,15 @@ def gui(target_user, backup_session=None):
                                                 parent=parent)
             if path:
                 try:
-                    preparation_profile.write(Path(path), replace(profile, manual_system_backup=None))
+                    preparation_profile.write(Path(path), replace(profile, manual_system_backup=None,
+                                                                   manual_answers={}, manual_autologin_user=None))
                 except (OSError, ValueError) as error:
                     messagebox.showerror('Не удалось сохранить профиль', str(error), parent=parent)
                 else:
                     self.status.set('Профиль полной подготовки сохранён.' if profile.mode == 'full'
                                     else 'Профиль ручной настройки сохранён.')
+                    return True
+            return False
 
         def save_manual_profile(self):
             profile = self.current_profile()
@@ -1705,42 +1713,83 @@ def gui(target_user, backup_session=None):
             profile.answers = {}
             profile.autologin_user = None
             selections = set(profile.actions)
-            questions = (('machine-id', 'rename'), ('exam-user', 'exam_user'),
-                         ('software-gia11', 'replace_yandex'), ('network-disable', 'network'))
-            for step, answer in questions:
-                if step not in selections:
-                    continue
-                decision = messagebox.askyesnocancel('Профиль ручной подготовки',
-                                                     preparation_profile.QUESTIONS[answer] + '?', parent=self.root)
-                if decision is None:
-                    return
-                profile.answers[answer] = decision
-            if 'autologin' in selections:
-                create_examen = profile.answers.get('exam_user', False)
-                name = self.manual_autologin_user
-                profile.autologin_user = name or self.choose_autologin_user(create_examen)
-                profile.answers['autologin'] = profile.autologin_user is not None
-            if profile.answers.get('exam_user') and not profile.password_hash and not setup_actions.exam_user_exists():
-                profile.password_hash = self.request_exam_password()
-                if profile.password_hash is None:
-                    return
+            if not selections:
+                messagebox.showinfo('Профиль ручной подготовки', 'Выберите действия для профиля.', parent=self.root)
+                return
             if 'cryptopro' not in selections:
                 profile.crypto_installer_url = None
-            if selections:
-                backup = profile.manual_system_backup
-                if backup is None:
-                    backup = messagebox.askyesnocancel(
-                        'Профиль ручной подготовки', 'Создать системную резервную копию перед запуском этого профиля?\n\n'
-                        'Да — создать копию. Нет — запустить подготовку без неё.', parent=self.root)
-                    if backup is None:
-                        return
-                profile.answers['system_backup'] = backup
-                reboot = messagebox.askyesnocancel('Профиль ручной подготовки',
-                                                    preparation_profile.QUESTIONS['reboot'] + '?', parent=self.root)
-                if reboot is None:
+
+            dialog = tk.Toplevel(self.root)
+            dialog.title('Ответы ручного профиля')
+            dialog.transient(self.root)
+            panel = ttk.Frame(dialog, padding=14)
+            panel.pack(fill='both', expand=True)
+            panel.columnconfigure(1, weight=1)
+            answers = {}
+            labels = PREPARATION_CHOICES
+            questions = (('machine-id', 'rename'), ('exam-user', 'exam_user'),
+                         ('software-gia11', 'replace_yandex'), ('autologin', 'autologin'),
+                         ('network-disable', 'network'))
+            defaults = {'system_backup': profile.manual_system_backup is not False, 'reboot': False}
+            defaults.update((key, key in ('rename', 'exam_user') or (key == 'autologin' and bool(self.manual_autologin_user)))
+                            for step, key in questions if step in selections)
+            for row, (key, default) in enumerate(defaults.items()):
+                default = profile.manual_answers.get(key, default) if key != 'system_backup' else default
+                answers[key] = value = tk.StringVar(dialog, labels[default])
+                ttk.Label(panel, text=preparation_profile.QUESTIONS[key]).grid(row=row, column=0, sticky='w', padx=(0, 10), pady=3)
+                ttk.Combobox(panel, textvariable=value, values=(labels[True], labels[False]), width=9,
+                             state='readonly').grid(row=row, column=1, sticky='w')
+
+            def field(label, value, **options):
+                row = panel.grid_size()[1]
+                ttk.Label(panel, text=label).grid(row=row, column=0, sticky='w', padx=(0, 10), pady=3)
+                ttk.Entry(panel, textvariable=value, width=35, **options).grid(row=row, column=1, sticky='ew')
+
+            user = tk.StringVar(dialog, self.manual_autologin_user or setup_actions.EXAM_USER)
+            password = tk.StringVar(dialog)
+            repeat = tk.StringVar(dialog)
+            installer = tk.StringVar(dialog, profile.crypto_installer_url or '')
+            saved_password = profile.password_hash
+            if 'autologin' in selections:
+                field('Пользователь для автовхода', user)
+            if 'exam-user' in selections:
+                field('Новый пароль Examen', password, show='•')
+                field('Повторите пароль Examen', repeat, show='•')
+            if 'cryptopro' in selections:
+                field('HTTPS-ссылка на архив КриптоПро', installer)
+                ttk.Label(panel, text='Для запуска через -manual без интерактивного терминала укажите ссылку.',
+                          wraplength=480).grid(row=panel.grid_size()[1], column=0, columnspan=2, sticky='w', pady=(3, 5))
+
+            def save():
+                try:
+                    profile.answers = {key: value.get() == labels[True] for key, value in answers.items()}
+                    profile.autologin_user = (setup_actions.autologin_name(user.get().strip())
+                                              if profile.answers.get('autologin') else None)
+                    profile.password_hash = None
+                    if profile.answers.get('exam_user'):
+                        if password.get() or repeat.get():
+                            if password.get() != repeat.get():
+                                raise ValueError('Пароли Examen не совпадают.')
+                            profile.password_hash = setup_actions.exam_password_hash(password.get())
+                        elif not saved_password and not setup_actions.exam_user_exists():
+                            raise ValueError('Укажите пароль для новой учётной записи Examen.')
+                        else:
+                            profile.password_hash = saved_password
+                    url = installer.get().strip()
+                    profile.crypto_installer_url = cryptopro_license.installer_url(url) if url else None
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    messagebox.showerror('Ответы ручного профиля', str(error), parent=dialog)
                     return
-                profile.answers['reboot'] = reboot
-            self.export_manual_profile(profile)
+                if self.export_manual_profile(profile, parent=dialog):
+                    dialog.destroy()
+
+            buttons = ttk.Frame(panel)
+            buttons.grid(row=panel.grid_size()[1], column=0, columnspan=2, sticky='e', pady=(10, 0))
+            ttk.Button(buttons, text='Сохранить JSON…', command=save, style='Action.TButton').pack(side='left', padx=(0, 6))
+            ttk.Button(buttons, text='Отмена', command=dialog.destroy).pack(side='left')
+            dialog.bind('<Escape>', lambda _event: dialog.destroy())
+            dialog.wait_visibility()
+            dialog.grab_set()
 
         def import_manual_profile(self):
             path = filedialog.askopenfilename(title='Загрузить профиль', filetypes=[('Профиль ГИА', '*.json')],
@@ -1757,18 +1806,21 @@ def gui(target_user, backup_session=None):
                         else:
                             manual_login = profile.autologin_user
                         profile.manual_system_backup = profile.answers.get('system_backup')
+                        profile.manual_answers = {key: value for key, value in profile.answers.items() if key != 'system_backup'}
+                        profile.manual_autologin_user = manual_login
                         profile.mode = None
                         profile.answers = self.profile_answers
                         profile.autologin_user = self.profile_autologin_user
                         profile.exam_scope = self.profile_exam_scope
                     else:
                         profile.manual_system_backup = self.manual_backup_choice()
+                        profile.manual_answers = self.manual_answers.copy()
+                        profile.manual_autologin_user = self.manual_autologin_user
                     preparation_profile.write(self.manual_profile_path, profile)
                 except (OSError, ValueError) as error:
                     messagebox.showerror('Не удалось загрузить профиль', str(error), parent=self.root)
                 else:
                     self.apply_profile(profile)
-                    self.manual_autologin_user = manual_login
                     self.status.set('Профиль ручной настройки загружен.')
                     self.update_buttons()
 
@@ -3298,7 +3350,7 @@ def gui(target_user, backup_session=None):
             current_user = target_user or (pwd.getpwuid(os.getuid()).pw_name if os.getuid() != 0 else preparation_user(None))
             overrides = profile is not None
             profile = profile or self.current_profile()
-            answers = profile.answers.copy() if full or overrides else {}
+            answers = profile.answers.copy() if full or overrides else profile.manual_answers.copy()
             if not full and not overrides and profile.manual_system_backup is not None:
                 answers['system_backup'] = profile.manual_system_backup
             if full and exam is None and profile.exam_scope:
@@ -3581,6 +3633,8 @@ def gui(target_user, backup_session=None):
                 return
             profile.answers.update(decisions)
             profile.manual_system_backup = self.manual_backup_choice()
+            profile.manual_answers = self.manual_answers.copy()
+            profile.manual_autologin_user = self.manual_autologin_user
             try:
                 preparation_profile.write(self.manual_profile_path, profile)
             except (OSError, ValueError) as error:
