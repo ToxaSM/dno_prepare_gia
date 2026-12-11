@@ -46,7 +46,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.4.2'
+APP_VERSION = '1.4.3'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -54,6 +54,7 @@ LIGHT_COLORS = {
     'selected': '#dfedfc', 'accent_text': '#174981', 'hover': '#eaf2fa', 'green': '#08734d',
     'green_hover': '#075d40', 'green_divider': '#349575', 'good': '#13633f', 'good_fill': '#e0f3e9', 'good_selected': '#bce3d2',
     'bad': '#9b3041', 'bad_fill': '#fbe6eb', 'bad_selected': '#f7cbd4',
+    'red': '#ad2f42', 'red_hover': '#8e2233',
     'warning': '#774d12', 'warning_fill': '#faefd8', 'warning_selected': '#f4dda9',
 }
 DARK_COLORS = {
@@ -62,6 +63,7 @@ DARK_COLORS = {
     'selected': '#263f59', 'accent_text': '#b9dbff', 'hover': '#223347', 'green': '#206f53',
     'green_hover': '#2a7f61', 'green_divider': '#47977a', 'good': '#a8e7c5', 'good_fill': '#203e35', 'good_selected': '#305b49',
     'bad': '#ffc0cc', 'bad_fill': '#492c3a', 'bad_selected': '#653747',
+    'red': '#a83145', 'red_hover': '#bb3a4f',
     'warning': '#f8d694', 'warning_fill': '#483b29', 'warning_selected': '#634d30',
 }
 PREPARATION_GROUPS = (
@@ -147,9 +149,12 @@ ACTION_HELP = {
                       'архиватор Ark и Midnight Commander. Существующие ярлыки пропускает.',
     'usb-repair': 'Устанавливает через DNF пакет mos-usb-repair для восстановления флешек.',
     'webcam-recorder': 'Устанавливает через DNF пакет kamoso для записи с веб-камеры.',
-    'shortcuts-extra': 'Копирует ярлыки доступных офисных приложений, включая LibreOffice, МойОфис и редактор Р7, '
-                       'а также браузеров, архиватора, утилит и приложения «Подготовка ПК к ГИА 2027». '
-                       'Существующие ярлыки пропускает.',
+    'shortcuts-extra': 'Добавляет ярлыки установленных приложений: восстановление флешек (mos-usb-repair), '
+                       'запись с веб-камеры (Kamoso) и «Подготовка ПК к ГИА 2027». Существующие ярлыки пропускает.',
+    'system-backup': 'Перед настройкой создаёт системную копию. На Btrfs сохраняет снимки подтомов / и /home. '
+                     'На ext4 создаёт файловый архив и показывает оценку объёма, свободного места и времени.\n\n'
+                     'Если снять галочку, ручной запуск пропустит копию. При выгрузке JSON программа спросит, '
+                     'нужна ли копия при запуске с этим профилем. Готовые копии видны в разделе «Резервные копии».',
     'refind': 'Сохраняет копию конфигурации rEFInd и выбирает запись MOS OS для запуска по умолчанию.',
     'google-key': 'Если установлен Google Chrome, загружает ключ подписи Google из официального источника '
                   'и импортирует его в RPM.',
@@ -294,8 +299,10 @@ def run_preparation(request):
                         print(ext4_backups.estimate_message(estimate), flush=True)
                         if estimate['large']:
                             print('Для такого объёма рекомендуется хранить одну копию.', flush=True)
+                        report(0, 'Создание и проверка файлового архива ext4')
                         copy_id = ext4_backups.create(request.get('keep_one_backup') is True)
                 else:
+                    report(0, 'Создание снимков Btrfs для / и /home')
                     copy_id = btrfs_backups.create_before_preparation()
                 entry['snapshot'] = copy_id
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
@@ -890,6 +897,8 @@ def gui(target_user, backup_session=None):
         button('Panel.TButton', c['panel'], c['border'], c['text'], c['hover'], background=c['panel'])
         button('PanelAction.TButton', c['selected'], c['selected'], c['accent_text'], c['hover'],
                background=c['panel'], font=('sans-serif', 10, 'bold'))
+        button('NetworkOff.TButton', c['red'], c['red'], '#ffffff', c['red_hover'], background=c['panel'])
+        button('NetworkOn.TButton', c['green'], c['green'], '#ffffff', c['green_hover'], background=c['panel'])
         button('Footer.TButton', c['panel'], c['border'], c['text'], c['hover'], background=c['nav'])
         button('Warn.TButton', c['panel'], c['border'], c['text'], c['warning_fill'])
         button('Danger.TButton', c['bad_fill'], c['bad_fill'], c['bad'], c['hover'])
@@ -1597,9 +1606,10 @@ def gui(target_user, backup_session=None):
                 label.grid(row=row, column=1, sticky='w')
                 self.network_labels[key] = label
             self.disable_internet = ttk.Button(info, text='Отключить интернет', command=self.request_network_disable,
-                                               style='Panel.TButton')
+                                               style='NetworkOff.TButton')
             self.disable_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
-            self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network, style='Panel.TButton')
+            self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network,
+                                               style='NetworkOn.TButton')
             self.restore_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
             self.restore_internet.grid_remove()
             self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.choose_clock_action,
@@ -1775,27 +1785,30 @@ def gui(target_user, backup_session=None):
             self.vars = {}
             self.option_buttons = {}
             viewport, groups = self.scrollable_page(tab)
+
+            def option_row(group, key, title, variable, command):
+                option = ttk.Frame(group, style='Card.TFrame')
+                size = max(24, round(self.root.winfo_fpixels('16p')))
+                help_icon = tk.Canvas(option, width=size, height=size, background=colors['panel'],
+                                      borderwidth=0, highlightthickness=0, cursor='question_arrow')
+                help_icon.create_oval(3, 3, size - 3, size - 3, outline=colors['muted'])
+                help_icon.create_text(size / 2, size / 2, text='?', fill=colors['muted'], font='TkDefaultFont')
+                help_icon.pack(side='left', padx=(0, 4))
+                self.bind_hint(help_icon, lambda: ACTION_HELP[key])
+                ttk.Checkbutton(option, text=title, variable=variable, command=command).pack(side='left')
+                return option
+
             for name, actions in PREPARATION_GROUPS:
                 group = ttk.Frame(groups, padding=(12, 9), style='Card.TFrame')
                 group.pack(fill='x', pady=(0, 6))
                 ttk.Label(group, text=name, style='CardTitle.TLabel').pack(anchor='w', pady=(0, 5))
                 if name == 'Основные':
-                    ttk.Checkbutton(group, text=preparation_profile.QUESTIONS['system_backup'],
-                                    variable=self.manual_backup, command=self.manual_selection_changed).pack(anchor='w', pady=(1, 5))
+                    option_row(group, 'system-backup', preparation_profile.QUESTIONS['system_backup'],
+                               self.manual_backup, self.manual_selection_changed).pack(anchor='w', pady=(1, 5))
                 for key, title in actions:
-                    self.vars[key] = tk.BooleanVar()
-                    option = ttk.Frame(group, style='Card.TFrame')
-                    size = max(24, round(self.root.winfo_fpixels('16p')))
-                    help_icon = tk.Canvas(option, width=size, height=size, background=colors['panel'],
-                                          borderwidth=0, highlightthickness=0, cursor='question_arrow')
-                    help_icon.create_oval(3, 3, size - 3, size - 3, outline=colors['muted'])
-                    help_icon.create_text(size / 2, size / 2, text='?', fill=colors['muted'], font='TkDefaultFont')
-                    help_icon.pack(side='left', padx=(0, 4))
-                    self.bind_hint(help_icon, lambda key=key: ACTION_HELP[key])
-                    button = ttk.Checkbutton(option, text=title, variable=self.vars[key],
-                                             command=self.manual_autologin_changed if key == 'autologin'
-                                             else self.manual_selection_changed)
-                    button.pack(side='left')
+                    self.vars[key] = variable = tk.BooleanVar()
+                    command = self.manual_autologin_changed if key == 'autologin' else self.manual_selection_changed
+                    option = option_row(group, key, title, variable, command)
                     self.option_buttons[key] = option
                     if key not in CONDITIONAL_ACTIONS:
                         option.pack(anchor='w', pady=2)
@@ -2782,9 +2795,10 @@ def gui(target_user, backup_session=None):
                                                     parent=self.root)
                 if choice is not True:
                     return {'system_backup': False} if choice is False else None
-            elif not confirmed and ext4 and not messagebox.askokcancel('Системная копия', detail + '\n\nСоздать файловый архив?',
-                                                                         parent=self.root):
-                return None
+            elif not confirmed:
+                prompt = detail + '\n\nСоздать файловый архив?' if ext4 else detail
+                if not messagebox.askokcancel('Системная копия', prompt, parent=self.root):
+                    return None
             if ext4 and estimate['large'] and keep_one is None:
                 keep_one = messagebox.askyesno('Хранение системных копий',
                                                'Архив большой. Оставить только одну копию? Старые архивы будут удалены '
@@ -2796,6 +2810,8 @@ def gui(target_user, backup_session=None):
             def done(estimate):
                 choice = self.choose_system_backup(estimate, allow_skip=False)
                 if choice is not None:
+                    self.append(ext4_backups.estimate_message(estimate) if estimate['kind'] == 'ext4'
+                                else 'Создание снимков Btrfs для / и /home.')
                     self.backup_request('create', keep_one_backup=choice['keep_one_backup'])
 
             self.execute('Проверка места для системной копии…',
@@ -2818,7 +2834,9 @@ def gui(target_user, backup_session=None):
                         self.execute('Запрос на перезагрузку…', reboot,
                                      lambda code: self.action_done('Перезагрузка', code), True)
                 elif action == 'create':
-                    self.append('Создана резервная копия системы и /home.\n')
+                    message = 'Создана резервная копия системы и /home.'
+                    self.status.set(message)
+                    self.append(message)
                 elif action == 'delete':
                     self.append('Резервная копия удалена.\n')
 

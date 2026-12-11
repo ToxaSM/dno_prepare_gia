@@ -13,7 +13,7 @@
 Скачайте RPM для МОС12 x86_64 со страницы [релизов](https://github.com/ToxaSM/dno_prepare_gia/releases/latest). Установите его через DNF из папки загрузки.
 
 ```bash
-sudo dnf install ./dno-gia-1.4.2-1.x86_64.rpm
+sudo dnf install ./dno-gia-1.4.3-1.x86_64.rpm
 ```
 
 Программа появится в меню **Утилиты**. При запуске она запрашивает права администратора через Polkit. Установщик добавляет `setup-gia-9` и `mos-scanner-prepare` из подключённых репозиториев. Для интерфейса нужны Python с Tkinter и модуль `python3-rpm`.

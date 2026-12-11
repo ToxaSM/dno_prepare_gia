@@ -41,8 +41,7 @@ EXAM_DESKTOP_SHORTCUTS=(libreoffice-writer libreoffice-calc libreoffice-impress 
                         'chromium-browser|chromium|org.chromium.Chromium'
                         'firefox|mozilla-firefox|org.mozilla.firefox|firefox-esr'
                         'ru.yandex.desktop.browser|yandex-browser|yandex-browser-stable' 'org.kde.ark|ark|ark5')
-EXTRA_SHORTCUTS=("${EXAM_DESKTOP_SHORTCUTS[@]}" dno-gia 'arc-browser|company.thebrowser.Arc|net.arc.Arc|arc'
-                 mos-usb-repair 'org.kde.kamoso|kamoso')
+EXTRA_SHORTCUTS=(mos-usb-repair 'org.kde.kamoso|kamoso' dno-gia)
 
 # Ссылки на файлы
 URL_REFIND="https://cloud-edu.mos.ru/s/Fc5cToSTjyzpbed/download/change_refind.sh"
@@ -252,7 +251,7 @@ apply_user_config() {
                     found=true
                 fi
             fi
-            if [[ $phase == ides || $phase == extra ]]; then
+            if [[ $phase == ides ]]; then
                 copy_office_shortcuts "$desktop" "${application_dirs[@]}" || return
                 if [[ ! -e $desktop/mc.desktop && ! -e $desktop/midnight-commander.desktop ]]; then
                     executable=$(command -v mc || true)
@@ -262,7 +261,7 @@ apply_user_config() {
                     fi
                 fi
             fi
-            [[ $found == true || $phase == ides || $phase == extra ]] || echo 'Установленные приложения с ярлыками для этой группы не найдены.'
+            [[ $found == true || $phase == ides ]] || echo 'Установленные приложения с ярлыками для этой группы не найдены.'
         fi
         target=/usr/local/share/applications/dno-gia.desktop
         if [[ $phase == desktop && -f $target && ! -e $desktop/dno-gia.desktop && ! -L $desktop/dno-gia.desktop ]]; then
