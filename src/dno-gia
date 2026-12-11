@@ -1,2 +1,17 @@
-#!/bin/sh
+#!/bin/bash
+if (( EUID == 0 )); then
+    for argument in "$@"; do
+        case $argument in
+            -manual|-m|-full|-f|-manual=*|-m=*|-full=*|-f=*|--undo-profile|--undo-profile=*)
+                log=$(mktemp /var/log/dno-gia-cli.XXXXXXXX.log) || exit 1
+                set -o pipefail
+                {
+                    printf 'Журнал: %s\n' "$log"
+                    /usr/bin/python3 -Es /opt/dno-gia/gia_gui.py "$@"
+                } 2>&1 | /usr/bin/tee -a -- "$log"
+                exit $?
+                ;;
+        esac
+    done
+fi
 exec /usr/bin/python3 -Es /opt/dno-gia/gia_gui.py "$@"

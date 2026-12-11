@@ -34,6 +34,8 @@ import startup_diagnostics as diagnostics
 import station_versions
 import ide_checks
 import preparation_profile
+import participants
+import recovery
 import release_updates
 import setup_actions
 from user_backups import UserBackups
@@ -44,7 +46,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.3.44'
+APP_VERSION = '1.4.1'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -160,6 +162,28 @@ PREPARATION_STEP_LABELS = {**PREPARATION_ACTIONS,
 EXAM_MODES = {'written': 'письменным экзаменам', 'computer': 'компьютерным экзаменам'}
 EXAM_CHOICES = {'9': 'ГИА-9', '11': 'ГИА-11', 'both': 'Оба экзамена'}
 SOFTWARE_ACTIONS = {'software-gia9': 'koge', 'software-gia11': 'kege'}
+RECOVERY_ADMIN_ACTIONS = {
+    'install': ('printer-install', 'Настроить принтер'),
+    'auto-printer': ('printer-install', 'Автоматически настроить принтер'),
+    'test-print': ('test-print', 'Отправить пробную страницу на принтер'),
+    'network-restore': ('network-restore', 'Восстановить сеть'),
+    'network-final': ('network-disable', PREPARATION_ACTIONS['network-disable']),
+    'sync-clock': ('sync-time', PREPARATION_ACTIONS['sync-time']),
+    'set-clock': ('set-clock', 'Установить дату и время'),
+    'kernel-install': ('kernel-install', 'Установить ядро Linux'),
+    'station-install': ('station-install', 'Обновить станцию ГИА'),
+    'cryptopro-install': ('cryptopro', PREPARATION_ACTIONS['cryptopro']),
+    'app-update': ('app-update', 'Обновить программу подготовки к ГИА'),
+    'reboot': ('reboot', 'Запросить перезагрузку'),
+}
+RECOVERY_BACKUP_ACTIONS = {'create': 'Создать системную копию', 'restore': 'Восстановить системную копию',
+                           'delete': 'Удалить системную копию'}
+RECOVERY_LABELS = {**PREPARATION_STEP_LABELS, **dict(RECOVERY_ADMIN_ACTIONS.values()),
+                   **{f'backup-{key}': label for key, label in RECOVERY_BACKUP_ACTIONS.items()},
+                   'restore-desktop': 'Восстановить рабочий стол', 'restore-configs': 'Восстановить конфигурацию ГИА',
+                   'participant-template': 'Сохранить эталон Examen', 'participant-prepare': 'Подготовить ПК к участнику',
+                   'participant-restore': 'Восстановить профиль участника', 'participant-export': 'Выгрузить копию участника',
+                   'scanner-settings': 'Открыть настройку сканера', 'printer-settings': 'Открыть настройки принтера'}
 PREPARATION_CHOICES = {None: 'Спросить', True: 'Да', False: 'Нет'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
 CRYPTO_ARCHIVE_RETRY = 5
@@ -249,6 +273,7 @@ def run_preparation(request):
         plan.pop()
     stop_input = sys.stdin.fileno() if request.get('allow_stop') is True else None
     console_mode = request.get('console') is True
+    copy_id = None
 
     def report(completed, task, scale=1):
         if console_mode:
@@ -259,15 +284,17 @@ def run_preparation(request):
     if with_backup:
         report(0, 'Создание системной резервной копии')
         try:
-            if btrfs_backups.mount_row('/')['fstype'] == 'ext4':
-                with printers.locked():
-                    estimate = ext4_backups.estimate()
-                    print(ext4_backups.estimate_message(estimate), flush=True)
-                    if estimate['large']:
-                        print('Для такого объёма рекомендуется хранить одну копию.', flush=True)
-                    copy_id = ext4_backups.create(request.get('keep_one_backup') is True)
-            else:
-                copy_id = btrfs_backups.create_before_preparation()
+            with recovery.track('backup-create', target) as entry:
+                if btrfs_backups.mount_row('/')['fstype'] == 'ext4':
+                    with printers.locked():
+                        estimate = ext4_backups.estimate()
+                        print(ext4_backups.estimate_message(estimate), flush=True)
+                        if estimate['large']:
+                            print('Для такого объёма рекомендуется хранить одну копию.', flush=True)
+                        copy_id = ext4_backups.create(request.get('keep_one_backup') is True)
+                else:
+                    copy_id = btrfs_backups.create_before_preparation()
+                entry['snapshot'] = copy_id
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f'Подготовка остановлена до первого действия. Не удалось создать резервную копию: {error}', flush=True)
             return 1
@@ -290,60 +317,64 @@ def run_preparation(request):
         report(index, title)
         if not console_mode:
             print(f'[{index}/{step_count}] {title}', flush=True)
-        try:
-            if step == 'exam-user':
-                setup_actions.prepare_exam_user(exam_password, recreate=recreate_examen)
-                target = setup_actions.EXAM_USER
-                status = 0
-            elif step == 'autologin':
-                setup_actions.configure_autologin(autologin)
-                status = 0
-            elif step in SOFTWARE_ACTIONS:
-                status = exam_software.run(SOFTWARE_ACTIONS[step], apply=True, replace_yandex=replace_yandex)
-            elif step in setup_actions.SETTINGS:
-                setup_actions.change_setting(step, user=target)
-                status = 0
-            elif step == 'network-disable':
-                setup_actions.restrict_network(user=target)
-                status = 0
-            elif step == 'sync-time':
-                status = setup_actions.synchronize_time()
-            elif step == 'refind':
-                setup_actions.configure_refind()
-                status = 0
-            elif step == 'cryptopro' and (crypto_installer or crypto_archive):
-                def crypto_progress(stage, task):
-                    report(index * 4 + stage, task, 4)
+        with recovery.track(step, target, copy_id) as entry:
+            try:
+                if step == 'exam-user':
+                    setup_actions.prepare_exam_user(exam_password, recreate=recreate_examen)
+                    target = setup_actions.EXAM_USER
+                    status = 0
+                elif step == 'autologin':
+                    setup_actions.configure_autologin(autologin)
+                    status = 0
+                elif step in SOFTWARE_ACTIONS:
+                    status = exam_software.run(SOFTWARE_ACTIONS[step], apply=True, replace_yandex=replace_yandex)
+                elif step in setup_actions.SETTINGS:
+                    setup_actions.change_setting(step, user=target)
+                    status = 0
+                elif step == 'network-disable':
+                    setup_actions.restrict_network(user=target)
+                    status = 0
+                elif step == 'sync-time':
+                    status = setup_actions.synchronize_time()
+                elif step == 'refind':
+                    setup_actions.configure_refind()
+                    status = 0
+                elif step == 'cryptopro' and (crypto_installer or crypto_archive):
+                    def crypto_progress(stage, task):
+                        report(index * 4 + stage, task, 4)
 
-                if console_mode and sys.stdin.isatty():
-                    status = console.install_crypto_with_retry(crypto_progress, crypto_archive, crypto_installer)
+                    if console_mode and sys.stdin.isatty():
+                        status = console.install_crypto_with_retry(crypto_progress, crypto_archive, crypto_installer)
+                    else:
+                        status = cryptopro_license.install_bundle(crypto_progress, path=crypto_archive, url=crypto_installer)
                 else:
-                    status = cryptopro_license.install_bundle(crypto_progress, path=crypto_archive, url=crypto_installer)
-            else:
-                user_args = ['--user', target] if target else []
-                scope_args = ['--exam-scope', exam_scope] if exam_scope and step in (
-                    'shortcuts-stations', 'shortcuts-ides', 'gia-configs') else []
-                status = subprocess.run(['/bin/bash', str(CORE), '--step', step, *user_args, *scope_args],
-                                        stdin=subprocess.DEVNULL).returncode
-                if step == 'cryptopro' and not status:
-                    health = cryptopro_license.bundle_health()
-                    count = len(health['packages'])
-                    total_crypto = len(cryptopro_license.RPM_PACKAGES)
-                    if count != total_crypto or health['damaged'] or not cryptopro_license.query():
-                        print(f'КриптоПро: {count}/{total_crypto} пакетов в нужных версиях, '
-                              'комплект или активация не подтверждены. Загрузите экзаменационный архив.', flush=True)
-                        status = 2
-        except cryptopro_license.ArchiveSourceError as error:
-            print(f'{CRYPTO_ARCHIVE_ERROR} {error}', flush=True)
-            if console_mode:
-                status = 2
-            else:
-                crypto_archive_failed = True
-                status = 0
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-            prefix = 'Ошибка КриптоПро' if step == 'cryptopro' else 'Ошибка'
-            print(f'{prefix}: {error}', flush=True)
-            status = 1
+                    user_args = ['--user', target] if target else []
+                    scope_args = ['--exam-scope', exam_scope] if exam_scope and step in (
+                        'shortcuts-stations', 'shortcuts-ides', 'gia-configs') else []
+                    status = subprocess.run(['/bin/bash', str(CORE), '--step', step, *user_args, *scope_args],
+                                            stdin=subprocess.DEVNULL).returncode
+                    if step == 'cryptopro' and not status:
+                        health = cryptopro_license.bundle_health()
+                        count = len(health['packages'])
+                        total_crypto = len(cryptopro_license.RPM_PACKAGES)
+                        if count != total_crypto or health['damaged'] or not cryptopro_license.query():
+                            print(f'КриптоПро: {count}/{total_crypto} пакетов в нужных версиях, '
+                                  'комплект или активация не подтверждены. Загрузите экзаменационный архив.', flush=True)
+                            status = 2
+            except cryptopro_license.ArchiveSourceError as error:
+                entry['status'] = 'warning'
+                print(f'{CRYPTO_ARCHIVE_ERROR} {error}', flush=True)
+                if console_mode:
+                    status = 2
+                else:
+                    crypto_archive_failed = True
+                    status = 0
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                prefix = 'Ошибка КриптоПро' if step == 'cryptopro' else 'Ошибка'
+                print(f'{prefix}: {error}', flush=True)
+                status = 1
+            if status and entry['status'] == 'started':
+                entry['status'] = 'warning' if status == 2 or (step == 'sync-time' and status == setup_actions.TIME_OFFLINE) else 'error'
         if step == 'exam-user' and status:
             print('Подготовка остановлена. Настройки для другого пользователя не применялись.', flush=True)
             return 3
@@ -376,12 +407,22 @@ def system_backup_request(request):
             raise RuntimeError(f'Системная копия для файловой системы {kind} недоступна.')
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             return {'kind': kind, 'fits': False, 'problem': str(error)}
-    return ext4_backups.execute(request) if kind == 'ext4' else btrfs_backups.execute(request)
+    backend = ext4_backups if kind == 'ext4' else btrfs_backups
+    if request['action'] in RECOVERY_BACKUP_ACTIONS:
+        return recovery.perform('backup-' + request['action'], lambda: backend.execute(request))
+    return backend.execute(request)
 
 
 def administrative(action, payload):
     if os.geteuid() != 0:
         raise RuntimeError('Для этой операции требуются права администратора.')
+    if action in RECOVERY_ADMIN_ACTIONS:
+        key, _ = RECOVERY_ADMIN_ACTIONS[action]
+        return recovery.perform(key, lambda: run_administrative(action, payload))
+    return run_administrative(action, payload)
+
+
+def run_administrative(action, payload):
     if action == 'launch-check':
         return 0
     if action == 'discover':
@@ -399,11 +440,18 @@ def administrative(action, payload):
         with printers.locked():
             printers.checked('systemctl', 'reboot')
     elif action in {'software-plan', 'software-install'}:
-        return exam_software.run(payload, apply=action == 'software-install')
+        if action == 'software-plan':
+            return exam_software.run(payload)
+        key = 'software-gia9' if payload == 'koge' else 'software-gia11'
+        return recovery.perform(key, lambda: exam_software.run(payload, apply=True))
     elif action == 'backups':
         print(json.dumps(system_backup_request(json.loads(payload)), ensure_ascii=False))
     elif action == 'backup-session':
         return serve_backup_session()
+    elif action == 'recovery':
+        print(json.dumps(recovery_request(json.loads(payload)), ensure_ascii=False))
+    elif action == 'participants':
+        print(json.dumps(participant_request(json.loads(payload)), ensure_ascii=False))
     elif action == 'network-restore':
         setup_actions.restore_network()
     elif action == 'network-final':
@@ -444,6 +492,47 @@ def administrative(action, payload):
         with printers.locked():
             return release_updates.install(APP_VERSION, payload)
     return 0
+
+
+def recovery_request(request):
+    action = request['action']
+    if action == 'recovery-list':
+        return recovery.list_actions()
+    if action == 'recovery-undo':
+        key = request.get('id')
+        if key is not None and (not isinstance(key, str) or not recovery.ID.fullmatch(key)):
+            raise ValueError('Неизвестный идентификатор действия.')
+        if key is None and request.get('all') is not True:
+            raise ValueError('Выберите действие для отмены.')
+        return recovery.undo(entry_id=key)
+    if action == 'recovery-user-backup':
+        user = preparation_user(request['user'])
+        kind = request['kind']
+        if kind not in {'desktop', 'configs'}:
+            raise ValueError('Неизвестный вид резервной копии.')
+        operation = 'restore-' + kind
+        config = request.get('config')
+        if config is not None and (not isinstance(config, str) or not Path(config).is_absolute() or '\0' in config):
+            raise ValueError('Некорректный путь к пользовательским настройкам.')
+        return recovery.perform(operation, lambda: recovery.user_command(
+            user, 'restore-backup', operation, [request['stamp'], request.get('program', '')], config=config),
+                                user=user, config=config)
+    if action == 'recovery-external' and request.get('operation') in {'printer-settings', 'scanner-settings'}:
+        recovery.perform(request['operation'], lambda: None)
+        return None
+    raise ValueError('Неизвестная операция восстановления.')
+
+
+def participant_request(request):
+    action = request['action']
+    if action == 'participant-list':
+        return participants.state()
+    if action == 'participant-start':
+        return participants.schedule(request['operation'], request.get('id'))
+    if action == 'participant-export':
+        participants.export(request['id'], request['path'])
+        return None
+    raise ValueError('Неизвестная операция с профилем участника.')
 
 
 def admin_command(kind, *args):
@@ -558,9 +647,11 @@ def serve_backup_session():
             elif request == {'action': 'kernel-versions'}:
                 result = setup_actions.kernel_versions()
             elif request == {'action': 'reboot'}:
-                with printers.locked():
-                    printers.checked('systemctl', 'reboot')
-                result = 0
+                result = administrative('reboot', '')
+            elif request.get('action') in {'recovery-list', 'recovery-undo', 'recovery-user-backup', 'recovery-external'}:
+                result = recovery_request(request)
+            elif request.get('action') in {'participant-list', 'participant-start', 'participant-export'}:
+                result = participant_request(request)
             else:
                 result = system_backup_request(request)
             reply({'result': result})
@@ -940,6 +1031,7 @@ def gui(target_user, backup_session=None):
                                        ('Сканеры', 'scan', self.build_scanners),
                                        ('КриптоПро', 'crypto', self.build_cryptopro),
                                        ('Резервные копии', 'backup', self.build_backups),
+                                       ('Восстановление', 'backup', self.build_recovery),
                                        ('Журнал', 'log', self.build_log)):
                 page = ttk.Frame(self.tabs)
                 build(page)
@@ -1157,7 +1249,42 @@ def gui(target_user, backup_session=None):
             self.update_check_button.pack(anchor='w', fill='x', pady=(6, 0))
             self.update_check_button.configure(state='disabled' if self.update_check_running else 'normal')
             ttk.Button(box, text='Отправить отчёт об ошибке', command=self.show_bug_report).pack(fill='x', pady=(6, 0))
+            ttk.Button(box, text='Сбросить настройки программы…', command=self.reset_app_settings).pack(fill='x', pady=(6, 0))
             ttk.Label(box, textvariable=self.update_feedback, wraplength=315).pack(anchor='w', pady=(6, 0))
+
+        def reset_app_settings(self):
+            if self.busy or self.testing_environments or self.checking or self.pending_network or self.finalizing_network:
+                messagebox.showinfo('Сброс настроек', 'Дождитесь завершения текущей операции.', parent=self.about_dialog)
+                return
+            if not messagebox.askyesno('Сброс настроек программы',
+                                       'Будут удалены локальные настройки программы, сохранённый выбор действий, '
+                                       'ответы профилей и результаты проверки сред.\n\n'
+                                       'Системные настройки, история действий, журналы и резервные копии сохранятся. '
+                                       'Экспортированные JSON-файлы останутся на диске. Продолжить?',
+                                       default='no', parent=self.about_dialog):
+                return
+            config = self.manual_profile_path.parent
+            try:
+                if config.is_symlink():
+                    config.unlink()
+                elif config.is_dir():
+                    shutil.rmtree(config)
+                self.environment_history_path.unlink(missing_ok=True)
+                self.environment_history_path.with_suffix('.lock').unlink(missing_ok=True)
+            except OSError as error:
+                messagebox.showerror('Сброс настроек', str(error), parent=self.about_dialog)
+                return
+            self.apply_profile(preparation_profile.Profile())
+            self.environment_history = {}
+            self.environment_results = {}
+            self.preparation_answers = {}
+            self.full_run_profile = None
+            if self.preparation_settings and self.preparation_settings[0].winfo_exists():
+                self.preparation_settings[0].destroy()
+            self.update_buttons()
+            self.update_readiness_labels()
+            self.status.set('Настройки программы сброшены.')
+            messagebox.showinfo('Сброс настроек', 'Настройки программы сброшены.', parent=self.about_dialog)
 
         def show_bug_report(self):
             dialog = tk.Toplevel(self.root)
@@ -1331,11 +1458,23 @@ def gui(target_user, backup_session=None):
                 button.configure(style='NavActive.TButton' if active else 'Nav.TButton',
                                  image=self.root.dno_icons[self.nav_icons[section], active])
             if (self.tabs.select() == str(self.backups_tab) and not self.backups_requested
+                    and self.backup_tabs.select() == str(self.system_backup_tab)
                     and not self.busy and not self.finalizing_network):
                 self.backups_requested = True
                 self.root.after_idle(lambda: self.backup_request('list'))
+            if self.tabs.select() != str(self.recovery_tab):
+                self.recovery_requested = False
+            elif not self.recovery_requested and not self.busy and not self.finalizing_network:
+                self.recovery_requested = True
+                self.root.after_idle(self.refresh_recovery)
 
         def on_backup_tab_changed(self, _event=None):
+            if self.backup_tabs.select() == str(self.participants_tab):
+                if self.tabs.select() == str(self.backups_tab):
+                    self.refresh_participant_copies()
+                return
+            if self.backup_tabs.select() == str(self.system_backup_tab):
+                self.highlight_section()
             for kind, (page, *_) in self.file_backup_tables.items():
                 if self.backup_tabs.select() == str(page):
                     self.refresh_file_backups(kind)
@@ -1469,8 +1608,10 @@ def gui(target_user, backup_session=None):
             ttk.Label(info, text=release, style='Card.TLabel', wraplength=145).grid(row=12, column=1, sticky='w')
             self.kernel_update = ttk.Button(info, text='Обновить ядро…', command=self.choose_kernel, style='Panel.TButton')
             self.kernel_update.grid(row=13, column=0, columnspan=2, sticky='ew', pady=2)
-            readiness = ttk.Frame(dashboard, padding=(15, 14), style='Card.TFrame')
-            readiness.grid(row=0, column=0, sticky='new', padx=(0, 12))
+            ready_panel = ttk.Frame(dashboard)
+            ready_panel.grid(row=0, column=0, sticky='new', padx=(0, 12))
+            readiness = ttk.Frame(ready_panel, padding=(15, 14), style='Card.TFrame')
+            readiness.pack(fill='x')
             readiness.columnconfigure((1, 2), weight=1)
             ttk.Label(readiness, text='Готовность к экзаменам', style='CardTitle.TLabel').grid(
                 row=0, column=0, columnspan=3, sticky='w', pady=(0, 6))
@@ -1518,6 +1659,15 @@ def gui(target_user, backup_session=None):
                                                 command=self.open_environment_checks, style='PanelAction.TButton')
             self.check_programming.grid(row=14, column=0, columnspan=3, sticky='w', pady=(9, 0))
 
+            participant_card = ttk.Frame(ready_panel, padding=(15, 12), style='Card.TFrame')
+            participant_card.pack(fill='x', pady=(10, 0))
+            ttk.Label(participant_card, text='Компьютерный ГИА', style='CardTitle.TLabel').pack(anchor='w', pady=(0, 6))
+            self.next_participant = ttk.Button(participant_card, text='Подготовить к новому участнику\nкомпьютерного экзамена',
+                                               command=self.prepare_participant, style='PanelAction.TButton')
+            self.next_participant.pack(fill='x', pady=(0, 5))
+            ttk.Button(participant_card, text='Восстановить старого участника', command=self.open_participant_copies,
+                       style='Panel.TButton').pack(fill='x')
+
             layout = None
 
             def fit_readiness(event):
@@ -1540,7 +1690,7 @@ def gui(target_user, backup_session=None):
                     return
                 layout = next_layout
                 if (int(info.grid_info()['row']) == 1) != stacked:
-                    readiness.grid_configure(columnspan=2 if stacked else 1, padx=0 if stacked else (0, 12))
+                    ready_panel.grid_configure(columnspan=2 if stacked else 1, padx=0 if stacked else (0, 12))
                     info.grid_configure(row=1 if stacked else 0, column=0 if stacked else 1, columnspan=2 if stacked else 1,
                                         pady=(10, 0) if stacked else 0)
                 primary.grid_configure(columnspan=1 if inline else 3, padx=(0, 8) if inline else 0)
@@ -2182,6 +2332,7 @@ def gui(target_user, backup_session=None):
             self.build_file_backups('desktop', 'Копии рабочего стола', (('date', 'Дата и время'),))
             self.build_file_backups('configs', 'Копии конфигураций ГИА',
                                     (('date', 'Дата и время'), ('program', 'Программа')))
+            self.build_participant_backups()
             self.backup_tabs.bind('<<NotebookTabChanged>>', self.on_backup_tab_changed)
             tabs = self.backup_tabs.tabs()
             captions = [self.backup_tabs.tab(page, 'text') for page in tabs]
@@ -2192,11 +2343,129 @@ def gui(target_user, backup_session=None):
                 narrow = event.width < 530
                 if narrow != compact:
                     compact = narrow
-                    texts = ('Система', 'Рабочий стол', 'Конфигурации ГИА') if compact else captions
+                    texts = ('Система', 'Рабочий стол', 'Конфигурации ГИА', 'Копии участников') if compact else captions
                     for page, caption in zip(tabs, texts):
                         self.backup_tabs.tab(page, text=caption)
 
             self.backup_tabs.bind('<Configure>', resize_backup_tabs)
+
+        def build_participant_backups(self):
+            page = self.participants_tab = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
+            self.backup_tabs.add(page, text='Копии участников')
+            self.participant_rows = {}
+            self.participant_template = False
+            self.participant_summary = tk.StringVar(value='Обновите список, чтобы загрузить копии Examen.')
+            controls = ttk.Frame(page)
+            controls.pack(side='bottom', fill='x', pady=(6, 0))
+            self.participant_restore = ttk.Button(controls, text='Восстановить профиль…', command=self.restore_participant)
+            self.participant_export = ttk.Button(controls, text='Забрать файлы…', command=self.export_participant)
+            self.participant_template_button = ttk.Button(controls, text='Сохранить эталон Examen…', command=self.save_participant_template)
+            self.pack_action_rows(controls, (ttk.Button(controls, text='Обновить', command=self.refresh_participant_copies),
+                                             self.participant_restore, self.participant_export, self.participant_template_button))
+            summary = ttk.Label(page, textvariable=self.participant_summary, style='Muted.TLabel', justify='left', wraplength=480)
+            summary.pack(side='bottom', fill='x', pady=(6, 0))
+            page.bind('<Configure>', lambda event: summary.configure(wraplength=max(1, event.width - 10)))
+            table = ttk.Frame(page)
+            table.pack(fill='both', expand=True)
+            self.participant_tree = ttk.Treeview(table, columns=('date', 'reason'), show='headings', selectmode='browse')
+            self.participant_tree.heading('date', text='Дата и время')
+            self.participant_tree.heading('reason', text='Когда создана')
+            self.participant_tree.column('date', width=165, minwidth=120)
+            self.participant_tree.column('reason', width=210, minwidth=110)
+            self.place_scrollable_tree(table, self.participant_tree)
+            self.participant_tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
+
+        def read_participants(self, action, **values):
+            request = {'action': action, **values}
+            if backup_session:
+                return backup_session.request(request)
+            args, env = admin_command('app', 'participants', json.dumps(request, ensure_ascii=False))
+            result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8')
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or 'Не удалось прочитать копии участников.')
+            return json.loads(result.stdout)
+
+        def show_participant_copies(self, data):
+            self.participant_template = data['template']
+            self.participant_rows = {row['id']: row for row in data['copies']}
+            selected = self.participant_tree.selection()
+            self.participant_tree.delete(*self.participant_tree.get_children())
+            for key, row in self.participant_rows.items():
+                self.participant_tree.insert('', 'end', iid=key, values=(self.copy_date(row), row['reason']))
+            if selected and selected[0] in self.participant_rows:
+                self.participant_tree.selection_set(selected[0])
+            summary = ('Эталон Examen сохранён.' if self.participant_template else 'Эталон Examen ещё не создан.')
+            job = data.get('job')
+            if job:
+                report = job.get('detail') or 'Замена профиля выполняется.'
+                summary += '\n' + report
+            self.participant_summary.set(summary)
+            self.update_buttons()
+
+        def refresh_participant_copies(self):
+            self.execute('Чтение копий участников…', lambda: self.read_participants('participant-list'),
+                         self.show_participant_copies)
+
+        def open_participant_copies(self):
+            already_open = (self.tabs.select() == str(self.backups_tab)
+                            and self.backup_tabs.select() == str(self.participants_tab))
+            self.backup_tabs.select(self.participants_tab)
+            self.tabs.select(self.backups_tab)
+            if not already_open:
+                self.root.after_idle(self.refresh_participant_copies)
+
+        def start_participant_job(self, operation, **values):
+            def done(result):
+                text = 'Операция запущена. Результат появится во вкладке «Копии участников».'
+                self.status.set(text)
+                self.append(text)
+
+            self.execute('Запуск операции с профилем Examen…', lambda: self.read_participants(
+                'participant-start', operation=operation, **values), done)
+
+        def save_participant_template(self):
+            if messagebox.askyesno('Эталон Examen', 'Сохранить текущий профиль Examen как эталон?\n\n'
+                                    'Перед первым участником настройте и проверьте среды программирования в Examen, '
+                                    'закройте их и удалите временные проекты. Убедитесь, что в профиле нет работ участников. '
+                                    'Активный сеанс Examen будет завершён.', default='no', parent=self.root):
+                self.start_participant_job('template')
+
+        def prepare_participant(self):
+            def ready(data):
+                self.show_participant_copies(data)
+                if not data['template']:
+                    self.save_participant_template()
+                    return
+                if messagebox.askyesno('Подготовка к новому участнику',
+                                       'Работа предыдущего участника сохранена?\n\n'
+                                       'Сеанс Examen будет завершён. Текущий профиль попадёт в закрытую резервную копию. '
+                                       'Для следующего участника будет восстановлен эталон с действующими настройками станций ГИА.',
+                                       default='no', parent=self.root):
+                    self.start_participant_job('prepare')
+
+            self.execute('Проверка эталона Examen…', lambda: self.read_participants('participant-list'), ready)
+
+        def restore_participant(self):
+            selection = self.participant_tree.selection()
+            if not selection or selection[0] not in self.participant_rows:
+                return
+            if messagebox.askyesno('Восстановление участника',
+                                    'Восстановить профиль из выбранной копии?\n\n'
+                                    'Сеанс Examen будет завершён. Текущий профиль сохранится в новую копию, '
+                                    'а настройки станций ГИА останутся актуальными.', default='no', parent=self.root):
+                self.start_participant_job('restore', id=selection[0])
+
+        def export_participant(self):
+            selection = self.participant_tree.selection()
+            if not selection or selection[0] not in self.participant_rows:
+                return
+            path = filedialog.asksaveasfilename(title='Сохранить файлы участника', defaultextension='.tar.gz',
+                                                initialfile=f'Examen-{selection[0]}.tar.gz',
+                                                filetypes=[('Архив профиля', '*.tar.gz')], parent=self.root)
+            if path:
+                self.execute('Выгрузка копии участника…', lambda: self.read_participants(
+                    'participant-export', id=selection[0], path=path),
+                    lambda _result: self.status.set('Архив участника сохранён.'))
 
         def build_file_backups(self, kind, title, columns):
             page = ttk.Frame(self.backup_tabs, padding=(0, 10, 0, 0))
@@ -2283,11 +2552,182 @@ def gui(target_user, backup_session=None):
                 self.status.set('Восстановление завершено.')
                 self.refresh_file_backups(kind)
 
-            self.execute(f'Восстанавливаем {subject}…', lambda: self.file_backups.restore(kind, stamp, program), done)
+            if os.geteuid() == 0:
+                messagebox.showwarning('Восстановление', 'Откройте программу из нужной учётной записи.', parent=self.root)
+                return
+            self.execute(f'Восстанавливаем {subject}…', lambda: self.read_recovery(
+                'recovery-user-backup', user=pwd.getpwuid(os.getuid()).pw_name, kind=kind, stamp=stamp,
+                program=program, config=str(self.file_backups.config)), done)
 
         def selection_backup(self):
             row = self.backup_tree.selection()
             return next((item for item in self.backup_rows if row and item['id'] == row[0]), None)
+
+        def build_recovery(self, tab):
+            self.recovery_tab = tab
+            self.recovery_rows = {}
+            self.recovery_requested = False
+            self.tabs.add(tab, text='Восстановление')
+            ttk.Label(tab, text='Восстановление', style='Title.TLabel').pack(anchor='w', pady=(0, 10))
+            controls = ttk.Frame(tab)
+            controls.pack(side='bottom', fill='x', pady=(7, 0))
+            self.recovery_restore = ttk.Button(controls, text='Отменить выбранное действие…',
+                                               command=lambda: self.undo_recovery(False), state='disabled')
+            self.recovery_snapshot_button = ttk.Button(controls, text='Открыть системную копию…',
+                                                       command=self.open_recovery_snapshot, state='disabled')
+            self.pack_action_rows(controls, (ttk.Button(controls, text='Обновить', command=self.refresh_recovery),
+                                  self.recovery_restore, ttk.Button(controls, text='Восстановить все настройки…',
+                                                                    command=lambda: self.undo_recovery(True)),
+                                  self.recovery_snapshot_button,
+                                  ttk.Button(controls, text='Экспорт отмены…', command=self.export_recovery)))
+            self.recovery_summary = tk.StringVar(value='Выберите действие, чтобы посмотреть способ отмены.')
+            detail = ttk.Label(tab, textvariable=self.recovery_summary, style='Muted.TLabel', justify='left', wraplength=650)
+            detail.pack(side='bottom', fill='x', pady=(7, 0))
+            tab.bind('<Configure>', lambda event: detail.configure(wraplength=max(1, event.width - 18)))
+            table = ttk.Frame(tab)
+            table.pack(fill='both', expand=True)
+            self.recovery_tree = ttk.Treeview(table, columns=('date', 'action', 'account', 'status'),
+                                              show='headings', selectmode='browse')
+            for key, label, width in (('date', 'Дата и время', 145), ('action', 'Действие', 290),
+                                      ('account', 'Пользователь', 105), ('status', 'Состояние', 145)):
+                self.recovery_tree.heading(key, text=label)
+                self.recovery_tree.column(key, width=width, minwidth=75, stretch=key == 'action')
+            self.place_scrollable_tree(table, self.recovery_tree)
+            self.recovery_tree.bind('<<TreeviewSelect>>', lambda _event: self.show_recovery_selection())
+
+        def read_recovery(self, action, **values):
+            request = {'action': action, **values}
+            if backup_session:
+                return backup_session.request(request)
+            args, env = admin_command('app', 'recovery', json.dumps(request, ensure_ascii=False))
+            result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8')
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or 'Не удалось прочитать историю восстановления.')
+            return json.loads(result.stdout)
+
+        def recovery_selection(self):
+            selected = self.recovery_tree.selection()
+            return self.recovery_rows.get(selected[0], {}) if selected else {}
+
+        def show_recovery_selection(self):
+            entry = self.recovery_selection()
+            available = entry.get('method') == 'direct' and not entry.get('undo')
+            self.recovery_restore.configure(state='normal' if available else 'disabled')
+            self.recovery_snapshot_button.configure(state='normal' if entry.get('snapshot') else 'disabled')
+            details = {'direct': 'Доступна отмена с проверкой текущего состояния.', 'unchanged': 'Настройки не изменились.',
+                       'snapshot': 'Для отмены используйте системную копию.',
+                       'unavailable': 'Для точечной отмены этого действия нет сохранённого состояния.'}
+            detail = 'Действие отменено.' if entry.get('undo') else details.get(entry.get('method'), '')
+            if entry.get('problem'):
+                detail += ' ' + entry['problem']
+            if entry.get('snapshot'):
+                detail += ' Доступность системной копии проверяется при открытии.'
+            self.recovery_summary.set(detail or ('Выберите выполненное действие.' if self.recovery_rows else 'Записей пока нет.'))
+
+        def refresh_recovery(self):
+            def show(rows):
+                selected = self.recovery_tree.selection()
+                self.recovery_rows = {entry['id']: entry for entry in rows}
+                self.recovery_tree.delete(*self.recovery_tree.get_children())
+                states = {'success': 'Выполнено', 'warning': 'Предупреждение', 'error': 'Ошибка', 'started': 'Прервано'}
+                for entry in rows:
+                    state = 'Отменено' if entry.get('undo') else states.get(entry['status'], entry['status'])
+                    stamp = datetime.fromisoformat(entry['time']).astimezone().strftime('%d.%m.%Y %H:%M:%S')
+                    self.recovery_tree.insert('', 'end', iid=entry['id'], values=(stamp, RECOVERY_LABELS.get(entry['action'], entry['action']),
+                                                                               entry.get('user') or '—', state))
+                if selected and selected[0] in self.recovery_rows:
+                    self.recovery_tree.selection_set(selected[0])
+                self.show_recovery_selection()
+                self.status.set('История восстановления обновлена.')
+
+            self.execute('Чтение истории восстановления…', lambda: self.read_recovery('recovery-list'), show)
+
+        def undo_recovery(self, all_settings):
+            if self.busy or self.finalizing_network:
+                return
+            entry = self.recovery_selection()
+            if not all_settings and (entry.get('method') != 'direct' or entry.get('undo')):
+                return
+            if all_settings:
+                snapshot = entry.get('snapshot') or next((item['snapshot'] for item in self.recovery_rows.values()
+                                                          if item.get('snapshot')), None)
+                if snapshot:
+                    use_snapshot = messagebox.askyesnocancel(
+                        'Восстановить все настройки', 'Для подготовки сохранена системная копия. Открыть её?\n\n'
+                        'Да — восстановление системы и /home из копии. Оно откатит и более поздние изменения.\n'
+                        'Нет — точечная отмена доступных действий в обратном порядке.', default='cancel', parent=self.root)
+                    if use_snapshot is None:
+                        return
+                    if use_snapshot:
+                        self.open_recovery_snapshot(snapshot, restore=True)
+                        return
+                prompt = ('Отменить все действия, для которых доступно точечное восстановление? '
+                          'Они будут обработаны от новых к старым. Для остальных действий откройте системную копию.')
+            else:
+                prompt = f'Отменить действие «{RECOVERY_LABELS.get(entry["action"], entry["action"])}»?'
+            if not messagebox.askyesno('Восстановление', prompt, default='no', parent=self.root):
+                return
+
+            def done(report):
+                restored = sum(item['ok'] is True for item in report)
+                for item in report:
+                    name = RECOVERY_LABELS.get(item['action'], item['action'])
+                    detail = item['detail'] or 'Операция отменена.'
+                    self.append(f'{name} · {detail}')
+                summary = f'Отменено действий: {restored} из {len(report)}. Подробности в журнале.'
+                if any(not item['ok'] for item in report):
+                    messagebox.showwarning('Восстановление', summary, parent=self.root)
+                else:
+                    messagebox.showinfo('Восстановление', summary, parent=self.root)
+                self.refresh_recovery()
+
+            values = {'all': True} if all_settings else {'id': entry['id']}
+            self.execute('Восстановление настроек…', lambda: self.read_recovery('recovery-undo', **values), done)
+
+        def open_recovery_snapshot(self, snapshot=None, *, restore=False):
+            snapshot = snapshot or self.recovery_selection().get('snapshot')
+            if not snapshot:
+                return
+
+            def done(data):
+                if not any(item['id'] == snapshot for item in data['copies']):
+                    messagebox.showerror('Системная копия', 'Копия больше недоступна на этом компьютере.', parent=self.root)
+                    return
+                self.backups_requested = True
+                self.show_backups(data)
+                self.tabs.select(self.backups_tab)
+                self.backup_tree.selection_set(snapshot)
+                self.backup_tree.see(snapshot)
+                self.update_backup_summary()
+                self.update_buttons()
+                if restore and self.backup_kind == 'btrfs':
+                    self.confirm_restore()
+
+            self.execute('Проверка системной копии…', lambda: self.read_system_backups('list'), done)
+
+        def export_recovery(self):
+            selected = self.recovery_selection()
+            entries = [entry for entry in self.recovery_rows.values() if entry.get('method') == 'direct' and not entry.get('undo')]
+            if not entries:
+                messagebox.showinfo('Экспорт отмены', 'Нет действий с точечной отменой для экспорта.', parent=self.root)
+                return
+            if selected in entries:
+                choice = messagebox.askyesnocancel('Экспорт отмены', 'Экспортировать только выбранный тип действия?\n\n'
+                                                    'Да — выбранный тип. Нет — все доступные типы действий.', parent=self.root)
+                if choice is None:
+                    return
+                if choice:
+                    entries = [selected]
+            path = filedialog.asksaveasfilename(title='Экспорт профиля отмены', initialfile='dno_prepare_gia_undo.json',
+                                               defaultextension='.json', filetypes=[('Профиль отмены', '*.json')], parent=self.root)
+            if path:
+                actions = list(dict.fromkeys(entry['action'] for entry in entries))
+                try:
+                    btrfs_backups.write_json(Path(path), {'version': 1, 'mode': 'undo', 'actions': actions})
+                except OSError as error:
+                    messagebox.showerror('Экспорт отмены', str(error), parent=self.root)
+                else:
+                    self.status.set('Профиль отмены сохранён.')
 
         def read_system_backups(self, action, **values):
             request = {'action': action, **values}
@@ -2565,6 +3005,11 @@ def gui(target_user, backup_session=None):
                 restore.configure(state='normal' if not blocked and tree.selection() and os.geteuid() != 0 else 'disabled')
             self.start_selected.configure(state='normal' if not preparing_blocked and self.available_manual_selection()
                                           else 'disabled')
+            participant_selected = bool(self.participant_tree.selection())
+            self.next_participant.configure(state='disabled' if preparing_blocked else 'normal')
+            self.participant_template_button.configure(state='disabled' if preparing_blocked else 'normal')
+            for button in (self.participant_restore, self.participant_export):
+                button.configure(state='normal' if participant_selected and not preparing_blocked else 'disabled')
             can_add = bool(device and not device.queue and not blocked)
             self.add.configure(state='normal' if can_add else 'disabled')
             self.printer_test.configure(state='normal' if device and device.queue and not blocked else 'disabled')
@@ -3925,6 +4370,7 @@ def gui(target_user, backup_session=None):
                 messagebox.showerror('Подготовка сканера', str(error), parent=self.root)
                 return
             self.append('Открыта утилита mos-scanner-prepare.')
+            self.audit_external('scanner-settings')
             if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
                 self.save_full_answers(scanner=True)
             self.update_buttons()
@@ -4183,6 +4629,17 @@ def gui(target_user, backup_session=None):
                 messagebox.showerror('Ручная настройка принтера',
                                      f'Не удалось открыть настройки принтеров KDE.\n{error}',
                                      parent=parent or self.root)
+            else:
+                self.audit_external('printer-settings')
+
+        def audit_external(self, operation):
+            def work():
+                try:
+                    self.read_recovery('recovery-external', operation=operation)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    self.post_event(('log', f'Не удалось записать действие в историю: {error}'))
+
+            threading.Thread(target=work, daemon=True).start()
 
         def offer_restart(self, code):
             self.finish_preparation_timer()
@@ -4232,6 +4689,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('-full', '-f', nargs='?', const='', metavar='ПРОФИЛЬ', help='полная подготовка, необязательный JSON или HTTPS')
     modes.add_argument('-manual', '-m', metavar='ПРОФИЛЬ', help='выполнить действия из JSON')
+    modes.add_argument('--undo-profile', metavar='ПРОФИЛЬ', help='отменить действия из JSON по локальной истории')
     modes.add_argument('--check-readiness', action='store_true', help='проверить готовность к экзаменам')
     modes.add_argument('--check-ides', action='store_true', help='выполнить тесты установленных сред программирования')
     modes.add_argument('--status', action='store_true', help='система, время, ядро, репозитории и готовность к экзаменам')
@@ -4239,7 +4697,7 @@ def main():
     modes.add_argument('--admin', choices=('launch-check', 'discover', 'install', 'auto-printer', 'test-print', 'reboot', 'software-plan', 'software-install',
                                             'backups', 'backup-session', 'network-restore', 'network-final',
                                             'sync-clock', 'set-clock', 'kernel-install', 'prepare', 'prepare-piped',
-                                            'app-update', 'station-install', 'cryptopro-install'),
+                                            'app-update', 'station-install', 'cryptopro-install', 'recovery', 'participants'),
                         help=argparse.SUPPRESS)
     exam_modes = parser.add_mutually_exclusive_group()
     exam_modes.add_argument('-print', dest='exam_mode', action='store_const', const='written',
@@ -4268,6 +4726,17 @@ def main():
             return administrative(args.admin, args.payload)
         if args.payload:
             parser.error('Получен лишний аргумент.')
+        if args.undo_profile:
+            if os.geteuid() != 0:
+                raise RuntimeError('Запустите отмену по профилю через sudo.')
+            actions = recovery.read_profile(args.undo_profile, RECOVERY_LABELS)
+            user = preparation_user(args.user) if args.user else None
+            report = recovery.undo(actions=actions, user=user)
+            for item in report:
+                marker = {True: '✓', False: '✗', None: '—'}[item['ok']]
+                detail = item['detail'] or 'Восстановлено исходное состояние.'
+                print(f'{marker} {RECOVERY_LABELS[item["action"]]} · {detail}', flush=True)
+            return 2 if any(item['ok'] is not True for item in report) else 0
         if args.full is not None or args.manual:
             scope = None
             if args.exam_mode:

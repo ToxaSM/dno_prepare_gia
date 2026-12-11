@@ -336,16 +336,16 @@ def install_kernel(selection):
     return 0
 
 
-def ensure_setup():
+def ensure_setup(*, stdout=None):
     if not Path(SETUP).is_file():
-        subprocess.run(['dnf', '-y', 'install', 'setup-gia-9'], check=True, stdin=subprocess.DEVNULL)
+        subprocess.run(['dnf', '-y', 'install', 'setup-gia-9'], check=True, stdin=subprocess.DEVNULL, stdout=stdout)
 
 
-def setup(*actions, user=None):
+def setup(*actions, user=None, stdout=None):
     args = [SETUP, *actions, '-y']
     if user:
         args += ['--user', user]
-    subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
+    subprocess.run(args, check=True, stdin=subprocess.DEVNULL, stdout=stdout)
 
 
 def change_setting(action, user=None):
@@ -501,7 +501,7 @@ def restrict_network(user=None):
         print('NetworkManager остановлен и заблокирован. Предыдущее состояние сети сохранено.', flush=True)
 
 
-def restore_network():
+def restore_network(*, quiet=False):
     with printers.locked():
         if not NETWORK_STATE.is_file():
             raise RuntimeError('Нет сохранённого состояния сети для восстановления.')
@@ -509,13 +509,19 @@ def restore_network():
         if 'manager' not in before and service_state(MANAGER)['ActiveState'] == 'active':
             before.update(manager_state())
         try:
-            ensure_setup()
-            setup('enable-network')
+            if quiet:
+                ensure_setup(stdout=subprocess.DEVNULL)
+                setup('enable-network', stdout=subprocess.DEVNULL)
+            else:
+                ensure_setup()
+                setup('enable-network')
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f'Команда enable-network завершилась с ошибкой. Восстанавливаем сохранённые настройки сети. {error}', flush=True)
+            if not quiet:
+                print(f'Команда enable-network завершилась с ошибкой. Восстанавливаем сохранённые настройки сети. {error}', flush=True)
         restore_network_state(before)
         NETWORK_STATE.unlink()
-        print('Восстановлены сетевые соединения, сохранённые настройки Wi-Fi и правило Polkit.', flush=True)
+        if not quiet:
+            print('Восстановлены сетевые соединения, сохранённые настройки Wi-Fi и правило Polkit.', flush=True)
 
 
 def configure_refind():

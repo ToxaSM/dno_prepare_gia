@@ -13,6 +13,7 @@ import exam_software
 import ide_checks
 import preparation_profile
 import printers
+import recovery
 import scanner
 import setup_actions
 import startup_diagnostics as diagnostics
@@ -277,7 +278,7 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
 
     default_hardware = full and not (scope and scope_id.startswith('computer-'))
     if answers.get('printer', default_hardware):
-        code = max(code, configure_printer())
+        code = max(code, recovery.perform('printer-install', configure_printer, user=user))
     if answers.get('scanner', default_hardware):
         configured, detail = scanner.status()
         print(f'Сканер: {detail}', flush=True)
@@ -293,9 +294,9 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         show_readiness(user, exams=exams)
     if defer_network:
         print('Заключительный шаг — отключение сети.', flush=True)
-        setup_actions.restrict_network(user=user)
+        recovery.perform('network-disable', lambda: setup_actions.restrict_network(user=user), user=user)
         print('Подготовка завершена (100 %).', flush=True)
     if answers.get('reboot', full):
         print('Запрошена перезагрузка.', flush=True)
-        printers.checked('systemctl', 'reboot')
+        recovery.perform('reboot', lambda: printers.checked('systemctl', 'reboot'))
     return code
