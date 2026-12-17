@@ -30,6 +30,7 @@ SYSTEM_FILES = {
 }
 USER_FILES = {
     'power-saving': ('powermanagementprofilesrc',),
+    'kde-desktops': ('kwinrc',),
     'automount': ('kded_device_automounterrc', 'kded5rc', 'kded6rc', 'autostart/dno-gia-usb.desktop'),
 }
 USER_BACKUPS = {'desktop-backup': 'desktop', 'gia-configs': 'configs',
@@ -38,6 +39,7 @@ SHORTCUT_ACTIONS = {'shortcuts-stations', 'shortcuts-ides', 'shortcuts-extra'}
 PACKAGE_ACTIONS = {*setup_actions.SETTINGS, 'station-gia9', 'station-gia11', 'station-written-gia9',
                    'station-koge', 'station-install', 'usb-repair', 'webcam-recorder'}
 NON_REVERSIBLE = {'sync-time', 'set-clock', 'reboot', 'test-print', 'backup-create', 'backup-delete', 'backup-restore',
+                  'backup-delete-all', 'delete-desktop-backups', 'delete-configs-backups', 'participant-delete-all',
                   'scanner-settings', 'printer-settings'}
 ACTION_ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError)
 
@@ -189,11 +191,7 @@ def system_paths(action):
         path = setup_actions.refind_config()
         return (path,) if path else ()
     if action == 'machine-id':
-        paths = (Path('/etc/hostname'), Path('/etc/machine-id'))
-        dbus_id = Path('/var/lib/dbus/machine-id')
-        if dbus_id.parent.is_dir() and dbus_id.resolve() != paths[1]:
-            paths += (dbus_id,)
-        return paths
+        return (Path('/etc/hostname'), *setup_actions.machine_id_paths())
     return SYSTEM_FILES.get(action, ())
 
 
@@ -385,6 +383,8 @@ if __name__ == '__main__':
         elif operation == 'restore-backup' and action in {'restore-desktop', 'restore-configs'}:
             saved = UserBackups().restore(USER_BACKUPS[action], *json.load(sys.stdin))
             result = str(saved) if saved else None
+        elif operation == 'delete-backups' and action in {'desktop', 'configs'}:
+            result = UserBackups().delete_all(action, json.load(sys.stdin))
         else:
             raise ValueError('Неизвестная операция восстановления.')
         print(json.dumps(result, ensure_ascii=False))

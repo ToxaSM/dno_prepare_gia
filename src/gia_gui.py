@@ -22,6 +22,7 @@ import threading
 import time
 import webbrowser
 
+import backup_inventory
 import btrfs_backups
 import bug_report
 import console
@@ -46,7 +47,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.4.3'
+APP_VERSION = '1.4.5'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -55,6 +56,7 @@ LIGHT_COLORS = {
     'green_hover': '#075d40', 'green_divider': '#349575', 'good': '#13633f', 'good_fill': '#e0f3e9', 'good_selected': '#bce3d2',
     'bad': '#9b3041', 'bad_fill': '#fbe6eb', 'bad_selected': '#f7cbd4',
     'red': '#ad2f42', 'red_hover': '#8e2233',
+    'disk_warning': '#b27718',
     'warning': '#774d12', 'warning_fill': '#faefd8', 'warning_selected': '#f4dda9',
 }
 DARK_COLORS = {
@@ -64,6 +66,7 @@ DARK_COLORS = {
     'green_hover': '#2a7f61', 'green_divider': '#47977a', 'good': '#a8e7c5', 'good_fill': '#203e35', 'good_selected': '#305b49',
     'bad': '#ffc0cc', 'bad_fill': '#492c3a', 'bad_selected': '#653747',
     'red': '#a83145', 'red_hover': '#bb3a4f',
+    'disk_warning': '#d49b38',
     'warning': '#f8d694', 'warning_fill': '#483b29', 'warning_selected': '#634d30',
 }
 PREPARATION_GROUPS = (
@@ -75,6 +78,7 @@ PREPARATION_GROUPS = (
         ('sync-time', 'Синхронизировать время'),
         ('power-saving', 'Настроить сон от батареи и энергосбережение от сети'),
         ('automount', 'Включить автомонтирование флешек'),
+        ('kde-desktops', 'Оставить один виртуальный рабочий стол KDE'),
         ('desktop-backup', 'Очистить рабочий стол с резервной копией'),
         ('gia-configs', 'Очистить старые конфигурации ГИА с резервной копией'),
         ('disable-updates', 'Отключить апплет обновлений'),
@@ -101,9 +105,13 @@ PREPARATION_GROUPS = (
     )),
 )
 CONDITIONAL_ACTIONS = {'refind': 'refind', 'google-key': 'chrome'}
+REBOOT_REQUIRED = {'machine-id': 'Перезагрузите компьютер, чтобы система и службы использовали новый machine-id.',
+                   'refind': 'Новый выбор по умолчанию в rEFInd применяется при следующей загрузке компьютера.'}
 PREPARATION_ACTIONS = dict(action for _, actions in PREPARATION_GROUPS for action in actions)
 ACTION_HELP = {
     'machine-id': 'Меняет имя компьютера и обновляет /etc/machine-id. Для применения нового идентификатора перезагрузите ПК.',
+    'kde-desktops': 'Сохраняет первый виртуальный рабочий стол KDE и удаляет остальные для выбранной учётной записи. '
+                    'В активном сеансе изменение применяется сразу, в остальных — при следующем входе.',
     'exam-user': 'Создаёт локальную запись Examen с домашним каталогом /home/Examen и оболочкой Bash. '
                  'Добавляет запись в wheel. При создании использует пароль из профиля или запрашивает его. '
                  'Ярлыки и настройки KDE применяет к Examen.',
@@ -185,12 +193,15 @@ RECOVERY_ADMIN_ACTIONS = {
     'reboot': ('reboot', 'Запросить перезагрузку'),
 }
 RECOVERY_BACKUP_ACTIONS = {'create': 'Создать системную копию', 'restore': 'Восстановить системную копию',
-                           'delete': 'Удалить системную копию'}
+                           'delete': 'Удалить системную копию', 'delete-all': 'Удалить все системные копии'}
 RECOVERY_LABELS = {**PREPARATION_STEP_LABELS, **dict(RECOVERY_ADMIN_ACTIONS.values()),
                    **{f'backup-{key}': label for key, label in RECOVERY_BACKUP_ACTIONS.items()},
                    'restore-desktop': 'Восстановить рабочий стол', 'restore-configs': 'Восстановить конфигурацию ГИА',
+                   'delete-desktop-backups': 'Удалить все копии рабочего стола',
+                   'delete-configs-backups': 'Удалить все копии конфигураций ГИА',
                    'participant-template': 'Сохранить эталон Examen', 'participant-prepare': 'Подготовить ПК к участнику',
                    'participant-restore': 'Восстановить профиль участника', 'participant-export': 'Выгрузить копию участника',
+                   'participant-delete-all': 'Удалить все копии участников',
                    'scanner-settings': 'Открыть настройку сканера', 'printer-settings': 'Открыть настройки принтера'}
 PREPARATION_CHOICES = {None: 'Спросить', True: 'Да', False: 'Нет'}
 PREPARATION_PROGRESS = 'DNO_GIA_PROGRESS '
@@ -406,6 +417,14 @@ def run_preparation(request):
 
 
 def system_backup_request(request):
+    if request['action'] == 'restore-results':
+        result = {'participant': participants.job_status()}
+        if not request.get('participant_only') and btrfs_backups.mount_row('/')['fstype'] == 'btrfs':
+            try:
+                result['system'] = btrfs_backups.execute({'action': 'restore-result'})
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                result['system_error'] = str(error)
+        return result
     kind = btrfs_backups.mount_row('/')['fstype']
     if request['action'] == 'system-backup-plan':
         try:
@@ -515,7 +534,7 @@ def recovery_request(request):
         if key is None and request.get('all') is not True:
             raise ValueError('Выберите действие для отмены.')
         return recovery.undo(entry_id=key)
-    if action == 'recovery-user-backup':
+    if action in {'recovery-user-backup', 'recovery-user-delete-backups'}:
         user = preparation_user(request['user'])
         kind = request['kind']
         if kind not in {'desktop', 'configs'}:
@@ -524,6 +543,9 @@ def recovery_request(request):
         config = request.get('config')
         if config is not None and (not isinstance(config, str) or not Path(config).is_absolute() or '\0' in config):
             raise ValueError('Некорректный путь к пользовательским настройкам.')
+        if action == 'recovery-user-delete-backups':
+            return recovery.perform(f'delete-{kind}-backups', lambda: recovery.user_command(
+                user, 'delete-backups', kind, request['ids'], config=config), user=user, config=config)
         return recovery.perform(operation, lambda: recovery.user_command(
             user, 'restore-backup', operation, [request['stamp'], request.get('program', '')], config=config),
                                 user=user, config=config)
@@ -542,6 +564,8 @@ def participant_request(request):
     if action == 'participant-export':
         participants.export(request['id'], request['path'])
         return None
+    if action == 'participant-delete-all':
+        return recovery.perform('participant-delete-all', lambda: participants.delete_all(request['ids']))
     raise ValueError('Неизвестная операция с профилем участника.')
 
 
@@ -658,9 +682,10 @@ def serve_backup_session():
                 result = setup_actions.kernel_versions()
             elif request == {'action': 'reboot'}:
                 result = administrative('reboot', '')
-            elif request.get('action') in {'recovery-list', 'recovery-undo', 'recovery-user-backup', 'recovery-external'}:
+            elif request.get('action') in {'recovery-list', 'recovery-undo', 'recovery-user-backup', 'recovery-user-delete-backups',
+                                           'recovery-external'}:
                 result = recovery_request(request)
-            elif request.get('action') in {'participant-list', 'participant-start', 'participant-export'}:
+            elif request.get('action') in {'participant-list', 'participant-start', 'participant-export', 'participant-delete-all'}:
                 result = participant_request(request)
             else:
                 result = system_backup_request(request)
@@ -926,6 +951,9 @@ def gui(target_user, backup_session=None):
                         gripcount=0, arrowsize=12)
         theme.map('Horizontal.TScrollbar', background=[('active', c['selected'])])
         theme.configure('Horizontal.TProgressbar', background=c['green'], troughcolor=c['field'], thickness=5)
+        for state, fill in (('Good', c['green']), ('Warning', c['disk_warning']), ('Critical', c['red'])):
+            theme.configure(f'Disk{state}.Horizontal.TProgressbar', background=fill, troughcolor=c['border'],
+                            lightcolor=fill, darkcolor=fill, bordercolor=c['border'], thickness=7)
         theme.configure('Nav.TNotebook', borderwidth=0, padding=0,
                         lightcolor=c['bg'], darkcolor=c['bg'], bordercolor=c['bg'])
         theme.layout('Nav.TNotebook.Tab', [])
@@ -1000,6 +1028,12 @@ def gui(target_user, backup_session=None):
             self.confirming_drop = False
             self.preparation_settings = None
             self.state_dir = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'dno-gia'
+            self.restore_notice_path = self.state_dir / 'restore-notices.json'
+            try:
+                notices = json.loads(self.restore_notice_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                notices = {}
+            self.restore_notices = notices if isinstance(notices, dict) else {}
             self.environment_history_path = self.state_dir / 'ide-checks.json'
             history_error = ''
             try:
@@ -1133,6 +1167,7 @@ def gui(target_user, backup_session=None):
             root.createfilehandler(self.events_reader, tk.READABLE, self.dispatch_events)
             root.bind('<Destroy>', self.close_events, add='+')
             root.after_idle(self.check_readiness)
+            root.after_idle(self.check_restore_outcomes)
 
         def open_crypto_installer(self):
             if self.busy or self.pending_network or self.testing_environments or self.finalizing_network:
@@ -1469,6 +1504,8 @@ def gui(target_user, backup_session=None):
                 active = section == self.tabs.select()
                 button.configure(style='NavActive.TButton' if active else 'Nav.TButton',
                                  image=self.root.dno_icons[self.nav_icons[section], active])
+            if self.tabs.select() == str(self.home_tab):
+                self.update_disk_space()
             if (self.tabs.select() == str(self.backups_tab) and not self.backups_requested
                     and self.backup_tabs.select() == str(self.system_backup_tab)
                     and not self.busy and not self.finalizing_network):
@@ -1536,8 +1573,9 @@ def gui(target_user, backup_session=None):
 
         def pack_action_rows(self, frame, buttons):
             def arrange(event):
-                needed = sum(button.winfo_reqwidth() + 7 for button in buttons)
-                columns = len(buttons) if needed <= event.width else 2 if event.width >= 360 else 1
+                widths = [button.winfo_reqwidth() + 7 for button in buttons]
+                two_columns = max(widths[::2]) + max(widths[1::2], default=0)
+                columns = len(buttons) if sum(widths) <= event.width else 2 if two_columns <= event.width else 1
                 for index, button in enumerate(buttons):
                     row, column = divmod(index, columns)
                     button.grid(row=row, column=column, sticky='w', padx=(0, 7), pady=(0, 4))
@@ -1545,6 +1583,7 @@ def gui(target_user, backup_session=None):
             frame.bind('<Configure>', arrange)
 
         def build_prepare(self, tab):
+            self.home_tab = tab
             self.tabs.add(tab, text='Главная')
             page_title = ttk.Label(tab, text=APP_NAME, image=self.header_icon, compound='left', style='Title.TLabel')
             page_title.pack(anchor='w', pady=(0, 15))
@@ -1594,12 +1633,23 @@ def gui(target_user, backup_session=None):
             except (OSError, StopIteration):
                 pass
             for row, (label, value) in enumerate((('Имя ПК', os.uname().nodename.split('.')[0]), ('ОС', os_name),
-                                                  ('Пользователь', getuser()), ('Рабочий стол', os.environ.get('XDG_CURRENT_DESKTOP', '—')),
-                                                  ('Свободно на /', f'{shutil.disk_usage("/").free / 2**30:.1f} ГиБ')), start=1):
+                                                  ('Пользователь', getuser()),
+                                                  ('Рабочий стол', os.environ.get('XDG_CURRENT_DESKTOP', '—'))), start=1):
                 ttk.Label(info, text=label, style='CardMuted.TLabel').grid(row=row, column=0, sticky='w', padx=(0, 10), pady=2)
                 ttk.Label(info, text=value, style='Card.TLabel', wraplength=190).grid(row=row, column=1, sticky='w')
+            ttk.Label(info, text='Свободно на /', style='CardMuted.TLabel').grid(row=5, column=0, sticky='w', padx=(0, 10), pady=2)
+            self.disk_space = ttk.Label(info, style='Card.TLabel')
+            self.disk_space.grid(row=5, column=1, sticky='w')
+            disk = ttk.Frame(info, style='Panel.TFrame')
+            disk.grid(row=6, column=0, columnspan=2, sticky='ew', pady=(0, 5))
+            self.disk_meter = ttk.Progressbar(disk, mode='determinate', maximum=100, length=80,
+                                              style='DiskGood.Horizontal.TProgressbar')
+            self.disk_meter.pack(side='left', fill='x', expand=True, padx=(0, 8))
+            self.disk_percent = ttk.Label(disk, style='CardMuted.TLabel', width=12, anchor='e')
+            self.disk_percent.pack(side='right')
+            self.update_disk_space()
             self.network_labels = {}
-            for row, (key, title) in zip((6, 9, 10), (('internet', 'Интернет'), ('repos', 'Репозитории МОС'),
+            for row, (key, title) in zip((7, 9, 10), (('internet', 'Интернет'), ('repos', 'Репозитории МОС'),
                                                     ('time', 'Время'))):
                 ttk.Label(info, text=title, style='CardMuted.TLabel').grid(row=row, column=0, sticky='w', pady=2, padx=(0, 10))
                 label = ttk.Label(info, text='Проверяется…', wraplength=137, style='CardMuted.TLabel')
@@ -1607,10 +1657,10 @@ def gui(target_user, backup_session=None):
                 self.network_labels[key] = label
             self.disable_internet = ttk.Button(info, text='Отключить интернет', command=self.request_network_disable,
                                                style='NetworkOff.TButton')
-            self.disable_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
+            self.disable_internet.grid(row=8, column=0, columnspan=2, sticky='ew', pady=2)
             self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network,
                                                style='NetworkOn.TButton')
-            self.restore_internet.grid(row=7, column=0, columnspan=2, sticky='ew', pady=2)
+            self.restore_internet.grid(row=8, column=0, columnspan=2, sticky='ew', pady=2)
             self.restore_internet.grid_remove()
             self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.choose_clock_action,
                                          style='Panel.TButton')
@@ -1728,6 +1778,20 @@ def gui(target_user, backup_session=None):
             readiness.bind('<Configure>', fit_readiness)
             self.bind_page_scroll(viewport, viewport)
 
+        def update_disk_space(self):
+            try:
+                usage = shutil.disk_usage('/')
+            except OSError:
+                self.disk_space.configure(text='Нет данных')
+                self.disk_percent.configure(text='—')
+                self.disk_meter.configure(value=0, style='DiskGood.Horizontal.TProgressbar')
+                return
+            used = round(100 * usage.used / (usage.used + usage.free)) if usage.used or usage.free else 0
+            state = 'Critical' if used >= 90 else 'Warning' if used >= 75 else 'Good'
+            self.disk_space.configure(text=f'{usage.free / 2**30:.1f} ГиБ')
+            self.disk_percent.configure(text=f'Занято {used}%')
+            self.disk_meter.configure(value=used, style=f'Disk{state}.Horizontal.TProgressbar')
+
         def bind_hint(self, widget, message):
             timer = tip = None
 
@@ -1796,6 +1860,10 @@ def gui(target_user, backup_session=None):
                 help_icon.pack(side='left', padx=(0, 4))
                 self.bind_hint(help_icon, lambda: ACTION_HELP[key])
                 ttk.Checkbutton(option, text=title, variable=variable, command=command).pack(side='left')
+                if key in REBOOT_REQUIRED:
+                    restart_icon = ttk.Label(option, text='⟳', style='CardWarn.TLabel', cursor='question_arrow')
+                    restart_icon.pack(side='left', padx=(6, 0))
+                    self.bind_hint(restart_icon, lambda: 'Требуется перезагрузка. ' + REBOOT_REQUIRED[key])
                 return option
 
             for name, actions in PREPARATION_GROUPS:
@@ -2342,7 +2410,10 @@ def gui(target_user, backup_session=None):
             self.backup_restore = ttk.Button(buttons, text='Восстановить…', command=self.confirm_restore)
             self.backup_delete = ttk.Button(buttons, text='Удалить…', command=self.confirm_backup_delete,
                                             style='Danger.TButton')
-            self.pack_action_rows(buttons, (self.backup_refresh, self.backup_create, self.backup_restore, self.backup_delete))
+            self.backup_delete_all = ttk.Button(buttons, text='Удалить все…', command=self.delete_all_system_backups,
+                                                style='Danger.TButton')
+            self.pack_action_rows(buttons, (self.backup_refresh, self.backup_create, self.backup_restore,
+                                             self.backup_delete, self.backup_delete_all))
             description = ttk.Label(tab, text='Копии системы (/) и домашнего раздела (/home)', style='Muted.TLabel')
             description.pack(anchor='w', pady=(2, 8))
             tab.bind('<Configure>', lambda event: description.configure(wraplength=max(1, event.width - 6)))
@@ -2354,10 +2425,10 @@ def gui(target_user, backup_session=None):
             card.bind('<Configure>', lambda event: summary.configure(wraplength=max(1, event.width - 20)))
             table = ttk.Frame(card, style='Panel.TFrame')
             table.pack(fill='both', expand=True)
-            self.backup_tree = ttk.Treeview(table, columns=('date', 'volumes', 'reason'), show='headings', selectmode='browse')
+            self.backup_tree = ttk.Treeview(table, columns=('date', 'volumes', 'reason', 'size'), show='headings', selectmode='browse')
             for column, name, width, minimum in (('date', 'Дата и время', 200, 165),
                                                  ('volumes', 'Подтома', 115, 85),
-                                                 ('reason', 'Создание', 215, 155)):
+                                                 ('reason', 'Создание', 175, 115), ('size', 'Размер', 105, 85)):
                 self.backup_tree.heading(column, text=name)
                 self.backup_tree.column(column, width=width, minwidth=minimum)
             self.place_scrollable_tree(table, self.backup_tree)
@@ -2387,24 +2458,30 @@ def gui(target_user, backup_session=None):
             self.backup_tabs.add(page, text='Копии участников')
             self.participant_rows = {}
             self.participant_template = False
+            self.participant_job_running = False
             self.participant_summary = tk.StringVar(value='Обновите список, чтобы загрузить копии Examen.')
             controls = ttk.Frame(page)
             controls.pack(side='bottom', fill='x', pady=(6, 0))
             self.participant_restore = ttk.Button(controls, text='Восстановить профиль…', command=self.restore_participant)
             self.participant_export = ttk.Button(controls, text='Забрать файлы…', command=self.export_participant)
             self.participant_template_button = ttk.Button(controls, text='Сохранить эталон Examen…', command=self.save_participant_template)
+            self.participant_delete_all = ttk.Button(controls, text='Удалить все…', command=self.delete_all_participant_copies,
+                                                     style='Danger.TButton')
             self.pack_action_rows(controls, (ttk.Button(controls, text='Обновить', command=self.refresh_participant_copies),
-                                             self.participant_restore, self.participant_export, self.participant_template_button))
+                                             self.participant_restore, self.participant_export, self.participant_template_button,
+                                             self.participant_delete_all))
             summary = ttk.Label(page, textvariable=self.participant_summary, style='Muted.TLabel', justify='left', wraplength=480)
             summary.pack(side='bottom', fill='x', pady=(6, 0))
             page.bind('<Configure>', lambda event: summary.configure(wraplength=max(1, event.width - 10)))
             table = ttk.Frame(page)
             table.pack(fill='both', expand=True)
-            self.participant_tree = ttk.Treeview(table, columns=('date', 'reason'), show='headings', selectmode='browse')
+            self.participant_tree = ttk.Treeview(table, columns=('date', 'reason', 'size'), show='headings', selectmode='browse')
             self.participant_tree.heading('date', text='Дата и время')
             self.participant_tree.heading('reason', text='Когда создана')
+            self.participant_tree.heading('size', text='Размер')
             self.participant_tree.column('date', width=165, minwidth=120)
             self.participant_tree.column('reason', width=210, minwidth=110)
+            self.participant_tree.column('size', width=105, minwidth=85)
             self.place_scrollable_tree(table, self.participant_tree)
             self.participant_tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
 
@@ -2419,16 +2496,20 @@ def gui(target_user, backup_session=None):
             return json.loads(result.stdout)
 
         def show_participant_copies(self, data):
+            self.update_disk_space()
             self.participant_template = data['template']
             self.participant_rows = {row['id']: row for row in data['copies']}
             selected = self.participant_tree.selection()
             self.participant_tree.delete(*self.participant_tree.get_children())
             for key, row in self.participant_rows.items():
-                self.participant_tree.insert('', 'end', iid=key, values=(self.copy_date(row), row['reason']))
+                self.participant_tree.insert('', 'end', iid=key, values=(self.copy_date(row), row['reason'],
+                                                                        backup_inventory.format_size(row.get('bytes'))))
             if selected and selected[0] in self.participant_rows:
                 self.participant_tree.selection_set(selected[0])
-            summary = ('Эталон Examen сохранён.' if self.participant_template else 'Эталон Examen ещё не создан.')
+            summary = self.backup_usage_text(self.participant_rows.values()) + '\n'
+            summary += 'Эталон Examen сохранён.' if self.participant_template else 'Эталон Examen ещё не создан.'
             job = data.get('job')
+            self.participant_job_running = bool(job and job['state'] == 'running')
             if job:
                 report = job.get('detail') or 'Замена профиля выполняется.'
                 summary += '\n' + report
@@ -2438,6 +2519,11 @@ def gui(target_user, backup_session=None):
         def refresh_participant_copies(self):
             self.execute('Чтение копий участников…', lambda: self.read_participants('participant-list'),
                          self.show_participant_copies)
+
+        def delete_all_participant_copies(self):
+            self.remove_all_copies('Копии участников', self.participant_rows,
+                                   lambda ids: self.read_participants('participant-delete-all', ids=ids),
+                                   self.show_participant_copies, self.refresh_participant_copies)
 
         def open_participant_copies(self):
             already_open = (self.tabs.select() == str(self.backups_tab)
@@ -2452,9 +2538,12 @@ def gui(target_user, backup_session=None):
                 text = 'Операция запущена. Результат появится во вкладке «Копии участников».'
                 self.status.set(text)
                 self.append(text)
+                if operation == 'restore' and result.get('job_id'):
+                    self.root.after(1500, self.check_restore_outcomes, result['job_id'], time.monotonic() + 1900)
 
             self.execute('Запуск операции с профилем Examen…', lambda: self.read_participants(
-                'participant-start', operation=operation, **values), done)
+                'participant-start', operation=operation, **values), done,
+                error_title='Не удалось запустить восстановление профиля' if operation == 'restore' else 'Ошибка')
 
         def save_participant_template(self):
             if messagebox.askyesno('Эталон Examen', 'Сохранить текущий профиль Examen как эталон?\n\n'
@@ -2507,7 +2596,9 @@ def gui(target_user, backup_session=None):
             buttons.pack(side='bottom', fill='x', pady=(7, 0))
             refresh = ttk.Button(buttons, text='Обновить', command=lambda: self.refresh_file_backups(kind))
             restore = ttk.Button(buttons, text='Восстановить…', command=lambda: self.restore_file_backup(kind))
-            self.pack_action_rows(buttons, (refresh, restore))
+            delete_all = ttk.Button(buttons, text='Удалить все…', command=lambda: self.delete_all_file_backups(kind),
+                                    style='Danger.TButton')
+            self.pack_action_rows(buttons, (refresh, restore, delete_all))
             card = ttk.Frame(page, padding=10, style='Card.TFrame')
             card.pack(fill='both', expand=True)
             summary = tk.StringVar()
@@ -2516,13 +2607,14 @@ def gui(target_user, backup_session=None):
             card.bind('<Configure>', lambda event: summary_label.configure(wraplength=max(1, event.width - 20)))
             table = ttk.Frame(card, style='Panel.TFrame')
             table.pack(fill='both', expand=True)
+            columns = (*columns, ('size', 'Размер'))
             tree = ttk.Treeview(table, columns=[key for key, _ in columns], show='headings', selectmode='browse')
             for key, label in columns:
                 tree.heading(key, text=label)
-                tree.column(key, minwidth=165 if key == 'date' else 155)
+                tree.column(key, minwidth=85 if key == 'size' else 155, width=105 if key == 'size' else 190)
             self.place_scrollable_tree(table, tree)
             tree.bind('<<TreeviewSelect>>', lambda _event: self.update_buttons())
-            self.file_backup_tables[kind] = page, tree, summary, {}, refresh, restore
+            self.file_backup_tables[kind] = page, tree, summary, {}, refresh, restore, delete_all
 
         def place_scrollable_tree(self, table, tree):
             table.columnconfigure(0, weight=1)
@@ -2544,32 +2636,42 @@ def gui(target_user, backup_session=None):
             tree.configure(yscrollcommand=vertical.set, xscrollcommand=scroll_width)
 
         def refresh_file_backups(self, kind):
-            _, tree, summary, rows, _, _ = self.file_backup_tables[kind]
+            self.execute('Подсчёт размера резервных копий…', lambda: self.file_backups.inventory(kind),
+                         lambda entries: self.show_file_backups(kind, entries))
+
+        def show_file_backups(self, kind, entries):
+            self.update_disk_space()
+            _, tree, summary, rows, *_ = self.file_backup_tables[kind]
             selected = tree.selection()
             tree.delete(*tree.get_children())
             rows.clear()
-            try:
-                entries = list(self.file_backups.rows(kind))
-            except (OSError, RuntimeError, ValueError) as error:
-                summary.set(str(error))
-            else:
-                for stamp, date, program in entries:
-                    key = f'{stamp}:{program}'
-                    rows[key] = stamp, date, program
-                    tree.insert('', 'end', iid=key, values=(date, program) if program else (date,))
-                if selected and selected[0] in rows:
-                    tree.selection_set(selected[0])
-                summary.set(f'Записей: {len(rows)}' if rows else 'Резервных копий пока нет.')
-                if os.geteuid() == 0:
-                    summary.set('Откройте программу из учётной записи, которой принадлежат резервные копии.')
+            for item in entries:
+                rows[item['id']] = item
+                columns = (item['date'], item['program']) if item['program'] else (item['date'],)
+                tree.insert('', 'end', iid=item['id'], values=(*columns, backup_inventory.format_size(item.get('bytes'))))
+            if selected and selected[0] in rows:
+                tree.selection_set(selected[0])
+            text = self.backup_usage_text(entries)
+            if os.geteuid() == 0:
+                text += '\nОткройте программу из учётной записи, которой принадлежат резервные копии.'
+            summary.set(text)
             self.update_buttons()
 
+        def delete_all_file_backups(self, kind):
+            _, _, _, rows, *_ = self.file_backup_tables[kind]
+            section = 'Копии рабочего стола' if kind == 'desktop' else 'Копии конфигураций ГИА'
+            self.remove_all_copies(section, rows, lambda ids: self.read_recovery(
+                'recovery-user-delete-backups', user=pwd.getpwuid(os.getuid()).pw_name, kind=kind, ids=ids,
+                config=str(self.file_backups.config)), lambda _data: self.show_file_backups(kind, []),
+                lambda: self.refresh_file_backups(kind))
+
         def restore_file_backup(self, kind):
-            _, tree, _, rows, _, _ = self.file_backup_tables[kind]
+            _, tree, _, rows, *_ = self.file_backup_tables[kind]
             selected = tree.selection()
             if not selected:
                 return
-            stamp, date, program = rows[selected[0]]
+            item = rows[selected[0]]
+            stamp, date, program = item['stamp'], item['date'], item['program']
             subject = f'конфигурацию {program}' if program else 'рабочий стол'
             prompt = (f'Восстановить {subject} из копии от {date}?\n\n'
                       'Текущая версия будет сохранена в отдельную копию.')
@@ -2582,15 +2684,19 @@ def gui(target_user, backup_session=None):
             def done(saved):
                 if saved:
                     self.append(f'Копия текущей версии сохранена в {saved}.')
-                self.status.set('Восстановление завершено.')
                 self.refresh_file_backups(kind)
+                text = 'Конфигурация восстановлена из резервной копии.' if program else 'Рабочий стол восстановлен из резервной копии.'
+                self.status.set(text)
+                self.append(text)
+                messagebox.showinfo('Восстановление завершено', text, parent=self.root)
 
             if os.geteuid() == 0:
                 messagebox.showwarning('Восстановление', 'Откройте программу из нужной учётной записи.', parent=self.root)
                 return
             self.execute(f'Восстанавливаем {subject}…', lambda: self.read_recovery(
                 'recovery-user-backup', user=pwd.getpwuid(os.getuid()).pw_name, kind=kind, stamp=stamp,
-                program=program, config=str(self.file_backups.config)), done)
+                program=program, config=str(self.file_backups.config)), done,
+                error_title='Не удалось восстановить резервную копию')
 
         def selection_backup(self):
             row = self.backup_tree.selection()
@@ -2773,6 +2879,62 @@ def gui(target_user, backup_session=None):
                 raise RuntimeError(result.stderr.strip() or 'Операция с резервными копиями отменена.')
             return json.loads(result.stdout)
 
+        def check_restore_outcomes(self, job_id=None, deadline=0):
+            def work():
+                try:
+                    data = self.read_system_backups('restore-results', participant_only=job_id is not None)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    self.post_event(('log', f'Результат восстановления не получен. {error}'))
+                    data = {}
+                self.post_event(('restore-outcomes', data, job_id, deadline))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_restore_outcomes(self, data, job_id, deadline):
+            if self.closing.is_set():
+                return
+            if self.root.grab_current() is not None:
+                self.root.after(350, self.show_restore_outcomes, data, job_id, deadline)
+                return
+            if data.get('system_error'):
+                self.append(f'Результат системного восстановления не получен. {data["system_error"]}')
+            system = data.get('system') or {}
+            state = system.get('status')
+            if state == 'booted':
+                self.restore_notice('system', system['id'], True, 'Система и /home успешно восстановлены из копии.')
+            elif state in ('aborted', 'interrupted'):
+                self.restore_notice('system', system['id'], False,
+                                    'Системное восстановление не завершилось. Подробности в разделе «Резервные копии».')
+
+            participant = data.get('participant') or {}
+            if participant.get('action') == 'restore' and participant.get('state') in ('success', 'error'):
+                if not job_id or participant.get('id') == job_id:
+                    self.restore_notice('participant', participant.get('id') or participant['date'],
+                                        participant['state'] == 'success', participant['detail'])
+                    return
+            if not job_id and participant.get('action') == 'restore' and participant.get('state') == 'running':
+                job_id = participant.get('id')
+                deadline = time.monotonic() + 1900
+            if job_id and time.monotonic() < deadline:
+                self.root.after(2000, self.check_restore_outcomes, job_id, deadline)
+            elif job_id:
+                messagebox.showwarning('Результат восстановления', 'Последний результат недоступен. '
+                                       'Проверьте вкладку «Копии участников».', parent=self.root)
+
+        def restore_notice(self, source, key, success, detail):
+            if self.restore_notices.get(source) == key:
+                return
+            self.restore_notices[source] = key
+            try:
+                btrfs_backups.write_json(self.restore_notice_path, self.restore_notices)
+            except OSError as error:
+                self.append(f'Не удалось сохранить отметку об уведомлении. {error}')
+            self.append(detail)
+            if success:
+                messagebox.showinfo('Восстановление завершено', detail, parent=self.root)
+            else:
+                messagebox.showerror('Восстановление не завершено', detail, parent=self.root)
+
         def choose_system_backup(self, estimate, allow_skip, keep_one=None, *, confirmed=False):
             ext4 = estimate['kind'] == 'ext4'
             detail = (estimate.get('problem') or (ext4_backups.estimate_message(estimate) if ext4 else
@@ -2828,8 +2990,10 @@ def gui(target_user, backup_session=None):
             def done(data):
                 self.show_backups(data)
                 if action == 'restore':
-                    self.append('Снимки подготовлены. Для применения перезагрузите компьютер.\n')
-                    if messagebox.askyesno('Восстановление подготовлено', 'Перезагрузить компьютер сейчас?', parent=self.root):
+                    text = 'Снимки успешно подготовлены. Изменения вступят в силу после перезагрузки.'
+                    self.status.set(text)
+                    self.append(text)
+                    if messagebox.askyesno('Восстановление подготовлено', text + '\n\nПерезагрузить компьютер сейчас?', parent=self.root):
                         reboot = (lambda: backup_session.request({'action': 'reboot'})) if backup_session else (lambda: self.stream('app', 'reboot'))
                         self.execute('Запрос на перезагрузку…', reboot,
                                      lambda code: self.action_done('Перезагрузка', code), True)
@@ -2840,14 +3004,17 @@ def gui(target_user, backup_session=None):
                 elif action == 'delete':
                     self.append('Резервная копия удалена.\n')
 
-            self.execute(labels[action], lambda: self.read_system_backups(action, **values), done)
+            self.execute(labels[action], lambda: self.read_system_backups(action, **values), done,
+                         error_title='Не удалось восстановить системную копию' if action == 'restore' else 'Ошибка')
 
         def show_backups(self, data):
+            self.update_disk_space()
             self.backup_rows = data['copies']
             self.backup_kind = data.get('kind', 'btrfs')
             ext4 = self.backup_kind == 'ext4'
             self.backup_tree.heading('volumes', text='Состав' if ext4 else 'Подтома')
-            self.backup_tree.heading('reason', text='Размер' if ext4 else 'Создание')
+            self.backup_tree.heading('reason', text='Источник' if ext4 else 'Создание')
+            self.backup_tree.heading('size', text='Размер' if ext4 else 'Объём данных')
             self.backup_status = data['status']
             self.backup_problem = data['problem']
             self.backup_audit = data['audit']
@@ -2855,7 +3022,8 @@ def gui(target_user, backup_session=None):
             self.backup_tree.delete(*self.backup_tree.get_children())
             for item in self.backup_rows:
                 date = self.copy_date(item)
-                self.backup_tree.insert('', 'end', iid=item['id'], values=(date, item.get('contents', '/ и /home'), item['reason']))
+                self.backup_tree.insert('', 'end', iid=item['id'], values=(date, item.get('contents', '/ и /home'), item['reason'],
+                                                                           backup_inventory.format_size(item.get('bytes'))))
             if selected and self.backup_tree.exists(selected[0]):
                 self.backup_tree.selection_set(selected[0])
             self.update_backup_summary()
@@ -2876,10 +3044,43 @@ def gui(target_user, backup_session=None):
                 elif selected.get('restore_kernel'):
                     report = f'Копия от {date} прошла проверку совместимости с ядром {selected["restore_kernel"]}.'
             if not report:
-                report = (self.backup_problem or (f'Найдено резервных копий: {len(self.backup_rows)}. '
-                                                 'Выберите копию, чтобы увидеть результат проверки.'
-                                                 if self.backup_rows else 'Резервных копий пока нет.'))
-            self.backup_summary.set(report)
+                report = self.backup_problem
+            usage = self.backup_usage_text(self.backup_rows, logical=self.backup_kind == 'btrfs')
+            self.backup_summary.set(usage + ('\n' + report if report else ''))
+
+        @staticmethod
+        def backup_usage_text(rows, *, logical=False):
+            if not rows:
+                return 'Резервных копий пока нет.'
+            size = backup_inventory.total(row.get('bytes') for row in rows)
+            label = 'Общий объём данных' if logical else 'Общий размер'
+            text = f'Копий: {len(rows)} · {label.lower()}: {backup_inventory.format_size(size)}'
+            if logical:
+                text += '\nСнимки Btrfs могут использовать общие блоки. Освобождаемое место может отличаться.'
+            return text
+
+        def remove_all_copies(self, section, rows, operation, apply, refresh):
+            if self.busy or not rows:
+                return
+            ids = list(rows)
+            if not messagebox.askyesno('Удалить все резервные копии', f'Удалить все копии в разделе «{section}»?\n\n'
+                                        f'Будет удалено копий: {len(ids)}. Отменить удаление нельзя.',
+                                        icon='warning', default='no', parent=self.root):
+                return
+
+            def done(result):
+                apply(result)
+                text = f'Удалено копий: {result["deleted"]}. Раздел «{section}».'
+                self.status.set(text)
+                self.append(text)
+
+            self.execute('Удаление резервных копий…', lambda: operation(ids), done,
+                         error_title='Не удалось удалить все резервные копии', on_error=refresh)
+
+        def delete_all_system_backups(self):
+            self.remove_all_copies('Системные копии', {row['id']: row for row in self.backup_rows},
+                                   lambda ids: self.read_system_backups('delete-all', ids=ids),
+                                   self.show_backups, lambda: self.backup_request('list'))
 
         @staticmethod
         def copy_date(copy):
@@ -2925,8 +3126,9 @@ def gui(target_user, backup_session=None):
 
         def confirm_backup_delete(self):
             copy = self.selection_backup()
+            target = 'архив' if self.backup_kind == 'ext4' else 'оба снимка'
             if copy and messagebox.askyesno('Удалить резервную копию',
-                                           f'Удалить оба снимка из копии от {self.copy_date(copy)}?',
+                                           f'Удалить {target} из копии от {self.copy_date(copy)}?',
                                            icon='warning', default='no', parent=self.root):
                 self.backup_request('delete', id=copy['id'])
 
@@ -3030,6 +3232,7 @@ def gui(target_user, backup_session=None):
             self.update_backup_summary()
             self.backup_create.configure(state='normal' if can_change_backups else 'disabled')
             self.backup_delete.configure(state='normal' if can_change_backups and selected_backup else 'disabled')
+            self.backup_delete_all.configure(state='normal' if can_change_backups and self.backup_rows else 'disabled')
             self.backup_restore.configure(state='normal' if can_change_backups and selected_backup and not self.backup_problem
                                           and not selected_backup.get('restore_problem')
                                           and self.backup_kind != 'ext4'
@@ -3038,15 +3241,18 @@ def gui(target_user, backup_session=None):
                 button.configure(state='disabled' if preparing_blocked else 'normal')
             can_stop = (self.preparing and not self.stop_requested and not self.crypto_installing) or self.pending_network
             self.stop_preparation.configure(state='normal' if can_stop and not self.applying_network else 'disabled')
-            for _, tree, _, _, refresh, restore in self.file_backup_tables.values():
+            for _, tree, _, rows, refresh, restore, delete_all in self.file_backup_tables.values():
                 refresh.configure(state='disabled' if blocked else 'normal')
                 restore.configure(state='normal' if not blocked and tree.selection() and os.geteuid() != 0 else 'disabled')
+                delete_all.configure(state='normal' if not blocked and rows and os.geteuid() != 0 else 'disabled')
             self.start_selected.configure(state='normal' if not preparing_blocked and self.available_manual_selection()
                                           else 'disabled')
             self.clear_manual.configure(state='normal' if self.manual_selection() or self.manual_backup.get() else 'disabled')
             participant_selected = bool(self.participant_tree.selection())
             self.next_participant.configure(state='disabled' if preparing_blocked else 'normal')
             self.participant_template_button.configure(state='disabled' if preparing_blocked else 'normal')
+            self.participant_delete_all.configure(state='normal' if not preparing_blocked and self.participant_rows
+                                                 and not self.participant_job_running else 'disabled')
             for button in (self.participant_restore, self.participant_export):
                 button.configure(state='normal' if participant_selected and not preparing_blocked else 'disabled')
             can_add = bool(device and not device.queue and not blocked)
@@ -3098,7 +3304,8 @@ def gui(target_user, backup_session=None):
                 self.logger.info('%s', entry)
                 self.display_log(f'{datetime.now():%H:%M:%S}  {entry}\n')
 
-        def execute(self, label, operation, callback, show_log=False, determinate=False, initial_percent=0):
+        def execute(self, label, operation, callback, show_log=False, determinate=False, initial_percent=0, *,
+                    error_title='Ошибка', on_error=None):
             if self.busy or self.finalizing_network:
                 return
             self.busy = True
@@ -3120,7 +3327,7 @@ def gui(target_user, backup_session=None):
                 try:
                     result = operation()
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                    self.post_event(('error', str(exc)))
+                    self.post_event(('error', str(exc), error_title, on_error))
                 else:
                     self.post_event(('done', callback, result))
 
@@ -3184,6 +3391,9 @@ def gui(target_user, backup_session=None):
                 if kind == 'app-update-installed':
                     self.show_installed_update(*values)
                     continue
+                if kind == 'restore-outcomes':
+                    self.show_restore_outcomes(*values)
+                    continue
                 if kind == 'internet-after-restore':
                     self.finish_internet_probe(values[0])
                     continue
@@ -3207,7 +3417,9 @@ def gui(target_user, backup_session=None):
                     self.applying_network = False
                     self.status.set('Операция завершилась с ошибкой. Подробности в журнале.')
                     self.append(values[0] + '\n')
-                    messagebox.showerror('Ошибка', values[0], parent=self.root)
+                    messagebox.showerror(values[1] if len(values) > 1 else 'Ошибка', values[0], parent=self.root)
+                    if len(values) > 2 and values[2]:
+                        self.root.after_idle(values[2])
                 else:
                     callback, result = values
                     callback(result)
@@ -3275,6 +3487,7 @@ def gui(target_user, backup_session=None):
         def update_diagnostics(self, kind, *values):
             if kind == 'check-done':
                 self.checking = False
+                self.update_disk_space()
                 if self.closing.is_set() and not self.testing_environments:
                     self.root.after_idle(self.root.destroy)
                     return

@@ -11,9 +11,11 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime
+from uuid import uuid4
 
 import printers
 import startup_diagnostics as diagnostics
@@ -36,6 +38,8 @@ LOCAL_PASSWD = Path('/etc/passwd')
 LOGIN_DEFS = Path('/etc/login.defs')
 LOGIN_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
 SDDM_CONFIG = Path('/etc/sddm.conf')
+SYSTEM_MACHINE_ID = Path('/etc/machine-id')
+DBUS_MACHINE_ID = Path('/var/lib/dbus/machine-id')
 PLASMA_SESSIONS = tuple(Path(path) for path in ('/usr/share/xsessions/01plasma.desktop',
                                                '/usr/share/xsessions/plasma.desktop',
                                                '/usr/share/wayland-sessions/plasmawayland.desktop'))
@@ -555,3 +559,123 @@ def configure_refind():
         write_file(backup, original, stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
         write_file(path, changed, stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
         print(f'В {path} выбрана запись «MOS OS». Резервная копия: {backup}', flush=True)
+
+
+def machine_id_paths():
+    paths = (SYSTEM_MACHINE_ID,)
+    if DBUS_MACHINE_ID.parent.is_dir() and DBUS_MACHINE_ID.resolve() != SYSTEM_MACHINE_ID:
+        paths += (DBUS_MACHINE_ID,)
+    if any(path.is_symlink() or (path.exists() and not path.is_file()) for path in paths):
+        raise RuntimeError('Поддерживаются обычные файлы machine-id и стандартная ссылка D-Bus на /etc/machine-id.')
+    return paths
+
+
+def reset_machine_identity():
+    paths = machine_id_paths()
+    originals = {}
+    for path in paths:
+        mounted = printers.command('findmnt', '--mountpoint', str(path), '--noheadings', timeout=5)
+        if mounted.returncode != 1:
+            raise RuntimeError(f'Не удалось подтвердить, что {path} доступен для атомарной замены.')
+        if path.exists():
+            info = path.stat()
+            originals[path] = (path.read_bytes(), stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
+    new_id = (uuid4().hex + '\n').encode('ascii')
+    while any(new_id.strip() == previous[0].strip() for previous in originals.values()):
+        new_id = (uuid4().hex + '\n').encode('ascii')
+    hostname = f'mos-{secrets.token_hex(3)}'
+    changed = []
+    restorecon = shutil.which('restorecon')
+    try:
+        for path in paths:
+            write_file(path, new_id, 0o444)
+            changed.append(path)
+        checks = (*paths, DBUS_MACHINE_ID) if DBUS_MACHINE_ID.is_symlink() else paths
+        if any(path.read_bytes() != new_id for path in checks):
+            raise RuntimeError('Проверка записанного machine-id не прошла.')
+        if restorecon:
+            printers.checked(restorecon, *map(str, paths))
+        printers.checked('hostnamectl', 'set-hostname', hostname)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        failures = []
+        for path in reversed(changed):
+            try:
+                if path in originals:
+                    write_file(path, *originals[path])
+                    if restorecon:
+                        printers.checked(restorecon, str(path))
+                else:
+                    path.unlink()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as rollback_error:
+                failures.append(f'{path} — {rollback_error}')
+        if failures:
+            raise RuntimeError(f'Ошибка смены machine-id. Не удалось полностью вернуть исходные файлы. {". ".join(failures)}') from error
+        raise
+    print(f'Имя ПК изменено на {hostname}. Новый machine-id записан и проверен. Перезагрузите компьютер.', flush=True)
+
+
+def reset_kde_desktops():
+    if os.geteuid() == 0:
+        raise RuntimeError('Настройки KDE нужно применять от имени пользователя рабочего стола.')
+    socket = Path('/run/user') / str(os.getuid()) / 'bus'
+    address = os.environ.get('DBUS_SESSION_BUS_ADDRESS') or (f'unix:path={socket}' if socket.is_socket() else '')
+    service = 'org.kde.KWin'
+    if address:
+        bus = ('busctl', f'--address={address}', '--timeout=5s')
+        owner = printers.checked(*bus, 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                                 'org.freedesktop.DBus', 'NameHasOwner', 's', service).strip()
+        if owner == 'b true':
+            target = (service, '/VirtualDesktopManager', 'org.kde.KWin.VirtualDesktopManager')
+
+            def desktops():
+                data = printers.checked(*bus, '--json=short', 'get-property', *target, 'desktops')
+                return [item[1] for item in sorted(json.loads(data)['data'])]
+
+            current = desktops()
+            if not current:
+                raise RuntimeError('KWin не вернул список рабочих столов.')
+            main, *extra = current
+            if extra:
+                printers.checked(*bus, 'set-property', *target, 'current', 's', main)
+                for desktop in reversed(extra):
+                    printers.checked(*bus, 'call', *target, 'removeDesktop', 's', desktop)
+                printers.checked(*bus, 'set-property', *target, 'rows', 'u', '1')
+            if desktops() != [main]:
+                raise RuntimeError('KWin не подтвердил, что остался один рабочий стол.')
+            print('В KDE оставлен только первый рабочий стол.', flush=True)
+            return
+        if owner != 'b false':
+            raise RuntimeError('Не удалось определить состояние сеанса KWin.')
+
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'kwinrc'
+    writer = shutil.which('kwriteconfig5') or shutil.which('kwriteconfig6')
+    if not writer:
+        raise RuntimeError('Не найдена утилита записи настроек KDE.')
+    config.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.dno-kwin-', dir=config.parent) as temp:
+        staged = Path(temp) / 'kwinrc'
+        desktop_keys = []
+        if config.is_file():
+            shutil.copy2(config, staged)
+            group = re.search(r'^\[Desktops\][^\S\n]*\n(.*?)(?=^\[|\Z)', staged.read_text(encoding='utf-8'), re.M | re.S)
+            if group:
+                desktop_keys = re.findall(r'^((?:Name|Id)_(?:[2-9]|[1-9][0-9]+))=', group[1], re.M)
+        for key in desktop_keys:
+            printers.checked(writer, '--file', str(staged), '--group', 'Desktops', '--key', key, '--delete')
+        for key in ('Number', 'Rows'):
+            printers.checked(writer, '--file', str(staged), '--group', 'Desktops', '--key', key, '1')
+        reader = str(Path(writer).with_name('kreadconfig' + writer[-1]))
+        if printers.checked(reader, '--file', str(staged), '--group', 'Desktops', '--key', 'Number').strip() != '1':
+            raise RuntimeError('Не удалось сохранить число рабочих столов KDE.')
+        staged.replace(config)
+    print('Настройки сохранены. При следующем входе в KDE будет один рабочий стол.', flush=True)
+
+
+if __name__ == '__main__':
+    actions = {'machine-id': reset_machine_identity, 'kde-desktops': reset_kde_desktops}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        sys.exit('Неизвестное действие настройки системы.')
+    try:
+        actions[sys.argv[1]]()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

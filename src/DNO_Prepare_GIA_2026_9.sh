@@ -15,6 +15,7 @@ CREATE_SHORTCUTS=true
 
 # Включить автомонтирование флешек в KDE? (true - ДА, false - НЕТ)
 ENABLE_AUTOMOUNT=true
+RESET_KDE_DESKTOPS=true
 
 # Резервное копирование и очистка старых конфигов GIA? (true - ДА, false - НЕТ)
 BACKUP_GIA_CONFIGS=true
@@ -130,6 +131,10 @@ apply_user_config() {
     fi
     local phase=$1
     shift
+    if [[ $phase == kde-desktops ]]; then
+        /usr/bin/python3 -Es "$(dirname -- "${BASH_SOURCE[0]}")/setup_actions.py" kde-desktops
+        return
+    fi
     local shortcuts=$1 clear=$2 automount=$3 backup=$4
     local exam_scope=${5:-}
     local -a station_apps=("${STATION_SHORTCUTS[@]}") config_folders=(EGKR_MSK GIA09_PPE_MSK GIA11_PPE koge Koge)
@@ -378,6 +383,7 @@ declare -A STEP_FUNCTIONS=(
     [shortcuts-ides]=create_ide_shortcuts
     [shortcuts-extra]=create_extra_shortcuts
     [automount]=enable_automount
+    [kde-desktops]=reset_kde_desktops
     [gia-configs]=backup_gia_configs
     [setup-gia-9]=configure_gia
     [battery]=configure_battery
@@ -408,7 +414,7 @@ while (( $# )); do
             EXAM_SCOPE=$2
             shift ;;
         --option)
-            [[ $# -ge 2 && $2 =~ ^(EXECUTE_REFIND|CLEAR_DESKTOP|CREATE_SHORTCUTS|ENABLE_AUTOMOUNT|BACKUP_GIA_CONFIGS|RUN_SETUP_GIA_9|DISABLE_BATTERY_PM|RANDOMIZE_HOSTNAME)=(true|false)$ ]] || exit 64
+            [[ $# -ge 2 && $2 =~ ^(EXECUTE_REFIND|CLEAR_DESKTOP|CREATE_SHORTCUTS|ENABLE_AUTOMOUNT|RESET_KDE_DESKTOPS|BACKUP_GIA_CONFIGS|RUN_SETUP_GIA_9|DISABLE_BATTERY_PM|RANDOMIZE_HOSTNAME)=(true|false)$ ]] || exit 64
             printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
             shift ;;
         --help)
@@ -480,6 +486,7 @@ create_station_shortcuts() { run_user_config stations true false false false "$E
 create_ide_shortcuts()     { run_user_config ides     true false false false "$EXAM_SCOPE"; }
 create_extra_shortcuts()   { run_user_config extra    true false false false; }
 enable_automount()   { run_user_config desktop false false true  false; }
+reset_kde_desktops() { run_user_config kde-desktops; }
 backup_gia_configs() { run_user_config desktop false false false true "$EXAM_SCOPE"; }
 configure_battery()  { configure_power_saving battery; }
 
@@ -746,33 +753,7 @@ configure_gia() {
 }
 
 reset_machine_identity() {
-    echo "🔄 Изменение имени ПК и сброс Machine ID..."
-    local RANDOM_SUFFIX NEW_HOSTNAME MACHINE_ID
-    RANDOM_SUFFIX=$(od -An -N3 -tx1 /dev/urandom | tr -d '[:space:]')
-    [[ $RANDOM_SUFFIX =~ ^[0-9a-f]{6}$ ]] || return 1
-    NEW_HOSTNAME="mos-$RANDOM_SUFFIX"
-    MACHINE_ID=$(dbus-uuidgen)
-    [[ $MACHINE_ID =~ ^[0-9a-f]{32}$ && $MACHINE_ID != 00000000000000000000000000000000 ]] || return 1
-    printf '%s\n' "$MACHINE_ID" > "$TEMP_DIR/machine-id"
-
-    write_machine_id() {
-        local destination=$1 staged
-        staged=$(mktemp "$(dirname -- "$destination")/.dno-machine-id.XXXXXXXX") || return
-        if ! install -m 0444 -- "$TEMP_DIR/machine-id" "$staged" || ! mv -T -- "$staged" "$destination"; then
-            rm -f -- "$staged"
-            return 1
-        fi
-        if command -v restorecon >/dev/null 2>&1; then
-            restorecon "$destination" || warn "Не удалось восстановить контекст $destination."
-        fi
-    }
-
-    write_machine_id /etc/machine-id || return
-    if [[ -d /var/lib/dbus && $(readlink -f -- /var/lib/dbus/machine-id) != /etc/machine-id ]]; then
-        write_machine_id /var/lib/dbus/machine-id || return
-    fi
-    hostnamectl set-hostname "$NEW_HOSTNAME" || return
-    echo "   ✅ Новое имя ПК: $NEW_HOSTNAME. Для применения machine-id нужна перезагрузка."
+    /usr/bin/python3 -Es "$(dirname -- "$SCRIPT_PATH")/setup_actions.py" machine-id
 }
 
 report_packages() {
@@ -809,6 +790,7 @@ else
         run_user_config desktop true "$CLEAR_DESKTOP" false false
     fi
     if [[ $ENABLE_AUTOMOUNT == true ]]; then enable_automount; fi
+    if [[ $RESET_KDE_DESKTOPS == true ]]; then reset_kde_desktops; fi
     if [[ $BACKUP_GIA_CONFIGS == true ]]; then backup_gia_configs; fi
     if [[ $RUN_SETUP_GIA_9 == true ]]; then configure_gia; fi
     if [[ $DISABLE_BATTERY_PM == true ]]; then configure_battery; fi

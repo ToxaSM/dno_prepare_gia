@@ -15,7 +15,7 @@ WHEEL = ('https://files.pythonhosted.org/packages/08/c3/'
          'e04f004a53c00dc01126b6f998264cef672c6883c36aa4bd65845a8eb4c0/'
          'tkinterdnd2-0.4.3-py3-none-any.whl')
 WHEEL_SHA256 = '8804f5d2e2a99713ec93e85384397fec6bf66fdf2065e3750938d55018971c4a'
-SOURCE = ('btrfs_backups.py', 'bug_report.py', 'console.py', 'cryptopro_license.py', 'dno-gia', 'DNO_Prepare_GIA_2026_9.sh', 'exam_software.py',
+SOURCE = ('backup_inventory.py', 'btrfs_backups.py', 'bug_report.py', 'console.py', 'cryptopro_license.py', 'dno-gia', 'DNO_Prepare_GIA_2026_9.sh', 'exam_software.py',
           'ext4_backups.py', 'gia-admin', 'gia_askpass.sh', 'gia_gui.py', 'ide_checks.py', 'license_dialog.py', 'printers.py',
           'participants.py', 'preparation_profile.py', 'recovery.py', 'release_updates.py', 'scanner.py', 'setup_actions.py', 'startup_diagnostics.py',
           'station_versions.py', 'usb_automount.py', 'user_backups.py')

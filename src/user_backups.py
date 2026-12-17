@@ -1,5 +1,6 @@
 """List and restore backups produced by desktop-backup and gia-configs."""
 
+from contextlib import contextmanager
 from datetime import datetime
 import fcntl
 import os
@@ -9,6 +10,8 @@ import shutil
 import subprocess
 import tempfile
 import time
+
+import backup_inventory
 
 
 DESKTOP_PREFIX = '.desktop_backup_'
@@ -79,18 +82,49 @@ class UserBackups:
         localized = self.home / 'Рабочий стол'
         return self.contained(localized if localized.is_dir() else self.home / 'Desktop')
 
-    def restore(self, kind, stamp, program=''):
-        if os.geteuid() == 0:
-            raise RuntimeError('Откройте программу из учётной записи, которой принадлежат резервные копии.')
+    def paths(self, kind, rows):
+        return {f'{stamp}:{program}': self.contained(self.home / (DESKTOP_PREFIX + stamp) if kind == 'desktop'
+                                                     else self.config_store / stamp / program)
+                for stamp, _, program in rows}
+
+    def inventory(self, kind):
+        rows = list(self.rows(kind))
+        paths = self.paths(kind, rows)
+        sizes = backup_inventory.sizes(paths.values())
+        return [{'id': f'{stamp}:{program}', 'stamp': stamp, 'date': date, 'program': program,
+                 'bytes': sizes.get(paths[f'{stamp}:{program}'])} for stamp, date, program in rows]
+
+    @contextmanager
+    def locked(self):
         fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('Рабочий стол или конфигурации уже изменяются другой операцией.') from None
-            return self.restore_locked(kind, stamp, program)
+            yield
         finally:
             os.close(fd)
+
+    def restore(self, kind, stamp, program=''):
+        if os.geteuid() == 0:
+            raise RuntimeError('Откройте программу из учётной записи, которой принадлежат резервные копии.')
+        with self.locked():
+            return self.restore_locked(kind, stamp, program)
+
+    def delete_all(self, kind, expected):
+        if os.geteuid() == 0:
+            raise RuntimeError('Откройте программу из учётной записи, которой принадлежат резервные копии.')
+        with self.locked():
+            paths = self.paths(kind, self.rows(kind))
+            backup_inventory.reject_mounts(paths.values(), 'В одной из копий есть точка монтирования. Сначала отмонтируйте её.')
+
+            def remove(path):
+                shutil.rmtree(path)
+                if kind == 'configs' and not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+
+            return {'deleted': backup_inventory.delete_confirmed(paths, expected, remove)}
 
     def restore_locked(self, kind, stamp, program):
         date = self.date(kind, stamp)

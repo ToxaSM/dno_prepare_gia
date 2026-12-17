@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from uuid import uuid4
 
+import backup_inventory
 import printers
 
 
@@ -319,8 +320,11 @@ class Store:
                 file.seek(max(0, self.audit_log.stat().st_size - 120000))
                 audit = file.read().decode('utf-8', errors='replace')
         rows = []
-        for copy in self.history():
+        copies = self.history()
+        sizes = backup_inventory.sizes((path for copy in copies for path in copy.paths), apparent=True)
+        for copy in copies:
             row = copy.row()
+            row['bytes'] = backup_inventory.total(sizes.get(path) for path in copy.paths)
             if not self.layout.restore_problem:
                 try:
                     row['restore_kernel'] = self.check_restore_copy(copy)
@@ -395,7 +399,18 @@ class Store:
     def delete(self, key):
         self.initialize()
         self.validate_active()
-        copy = self.get_copy(key)
+        self.delete_copy(self.get_copy(key))
+
+    def delete_all(self, expected):
+        self.initialize()
+        self.validate_active()
+        copies = {copy.key: copy for copy in self.history()}
+        if any(not read_only(path) for copy in copies.values() for path in copy.paths):
+            raise RuntimeError('Одна из системных копий больше не является снимком только для чтения.')
+        return backup_inventory.delete_confirmed(copies, expected, self.delete_copy)
+
+    def delete_copy(self, copy):
+        key = copy.key
         stage = self.copies / ('.deleting-' + uuid4().hex)
         if COPY_ID.fullmatch(key):
             copy.paths[0].parent.rename(stage)
@@ -496,17 +511,23 @@ def safe_file(root, name, location='в снимке корня'):
 
 def execute(request):
     action = request['action']
-    if action not in {'list', 'create', 'delete', 'restore'}:
+    if action not in {'list', 'create', 'delete', 'delete-all', 'restore', 'restore-result'}:
         raise ValueError('Неизвестное действие с резервными копиями.')
     with printers.locked():
         layout = system_layout()
-        with mounted_top(layout, writable=action != 'list') as top:
+        with mounted_top(layout, writable=action not in {'list', 'restore-result'}) as top:
             store = Store(top, layout)
+            if action == 'restore-result':
+                status, record = store.restore_state()
+                return {'status': status, 'id': record['transaction']} if record else None
             try:
                 if action == 'create':
                     store.create()
                 elif action == 'delete':
                     store.delete(request['id'])
+                elif action == 'delete-all':
+                    removed = store.delete_all(request['ids'])
+                    return {**store.state(), 'deleted': removed}
                 elif action == 'restore':
                     store.restore(request['id'], request.get('preserve') is True, request.get('expected_kernel'))
                 return store.state()

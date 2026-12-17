@@ -15,6 +15,7 @@ import tempfile
 import time
 from uuid import uuid4
 
+import backup_inventory
 import btrfs_backups
 import printers
 import recovery
@@ -76,11 +77,7 @@ def station_paths(home):
 
 
 def check_mounts(home):
-    output = printers.checked('findmnt', '--json', '--list', '--output', 'TARGET')
-    for entry in json.loads(output)['filesystems']:
-        target = Path(entry['target'])
-        if target == home or home in target.parents:
-            raise RuntimeError('Внутри профиля Examen есть точка монтирования. Закройте её перед заменой профиля.')
+    backup_inventory.reject_mounts((home,), 'Внутри профиля Examen есть точка монтирования. Отмонтируйте её.')
 
 
 def copy_home(source, target):
@@ -126,19 +123,41 @@ def backup_row(folder):
     return {'id': folder.name, 'date': item['date'], 'reason': item['reason']}
 
 
-def state():
+def job_status():
     root = store()
     if root is None:
-        return {'template': False, 'copies': [], 'job': None}
-    rows = (backup_row(item) for item in sorted(root.iterdir(), reverse=True))
+        return None
     job = root / 'job.json'
     status = json.loads(job.read_text(encoding='utf-8')) if job.is_file() else None
     if status and status['state'] == 'running':
         unit = printers.command('systemctl', 'is-active', UNIT, timeout=5).stdout.strip()
         if unit not in {'active', 'activating', 'deactivating'}:
             status.update(state='error', detail=f'Операция прервана. Подробности: journalctl -u {UNIT}.')
-    return {'template': available_template(), 'copies': [row for row in rows if row],
-            'job': status}
+    return status
+
+
+def state():
+    root = store()
+    if root is None:
+        return {'template': False, 'copies': [], 'job': None}
+    rows = [row for item in sorted(root.iterdir(), reverse=True) if (row := backup_row(item))]
+    sizes = backup_inventory.sizes(root / row['id'] for row in rows)
+    for row in rows:
+        row['bytes'] = sizes.get(root / row['id'])
+    return {'template': available_template(), 'copies': rows, 'job': job_status()}
+
+
+def delete_all(expected):
+    with printers.locked(timeout=5):
+        unit = printers.command('systemctl', 'is-active', UNIT, timeout=5).stdout.strip()
+        if unit in {'active', 'activating', 'deactivating'}:
+            raise RuntimeError('Дождитесь завершения операции с профилем Examen.')
+        root = store()
+        copies = {path.name: path for path in root.iterdir() if backup_row(path)} if root else {}
+        if root:
+            check_mounts(root)
+        deleted = backup_inventory.delete_confirmed(copies, expected, shutil.rmtree)
+        return {**state(), 'deleted': deleted}
 
 
 def lookup(key):
@@ -247,19 +266,18 @@ def preflight(action, key=None):
 
 def schedule(action, key=None):
     preflight(action, key)
+    job_id = uuid4().hex
     args = ['/usr/bin/systemd-run', '--no-block', '--collect', '--property=Type=exec',
-            f'--unit={UNIT}', '/usr/bin/python3', '-Es', str(Path(__file__).resolve()), action]
-    if key is not None:
-        args.append(key)
+            f'--unit={UNIT}', '/usr/bin/python3', '-Es', str(Path(__file__).resolve()), action, key or '', job_id]
     printers.checked(*args, timeout=15)
-    return {'unit': UNIT}
+    return {'unit': UNIT, 'job_id': job_id}
 
 
-def execute(action, key=None):
+def execute(action, key=None, *, job_id=None):
     if action not in ACTIONS:
         raise ValueError('Неизвестное действие с профилем участника.')
     store(create=True)
-    job = {'action': action, 'date': datetime.now().astimezone().isoformat(), 'state': 'running'}
+    job = {'id': job_id or uuid4().hex, 'action': action, 'date': datetime.now().astimezone().isoformat(), 'state': 'running'}
     btrfs_backups.write_json(STORE / 'job.json', job)
     try:
         user = preflight(action, key)
@@ -323,6 +341,8 @@ if __name__ == '__main__':
     try:
         if len(sys.argv) == 3 and sys.argv[1] == 'write-export':
             save_archive(Path(sys.argv[2]), sys.stdin.buffer)
+        elif os.geteuid() == 0 and len(sys.argv) == 4 and re.fullmatch(r'[a-f0-9]{32}', sys.argv[3]):
+            execute(sys.argv[1], sys.argv[2] or None, job_id=sys.argv[3])
         elif os.geteuid() == 0 and 2 <= len(sys.argv) <= 3:
             execute(*sys.argv[1:])
         else:

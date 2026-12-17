@@ -12,6 +12,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
+import backup_inventory
 import printers
 
 
@@ -100,7 +101,7 @@ def state():
     for file in archives():
         stamp = COPY.fullmatch(file.name)[1]
         date = datetime.strptime(stamp, '%Y%m%dT%H%M%S%fZ').replace(tzinfo=timezone.utc)
-        rows.append({'id': file.name, 'date': date.isoformat(), 'reason': f'{file.stat().st_size / GIB:.2f} ГиБ',
+        rows.append({'id': file.name, 'date': date.isoformat(), 'reason': 'Архив ext4', 'bytes': file.stat().st_blocks * 512,
                      'contents': 'Файловый архив'})
     return {'copies': rows, 'status': '', 'problem': '', 'kind': 'ext4', 'audit': ''}
 
@@ -172,6 +173,10 @@ def execute(request):
             if file is None:
                 raise ValueError('Архив не найден.')
             file.unlink()
+        elif action == 'delete-all':
+            copies = {file.name: file for file in archives()}
+            deleted = backup_inventory.delete_confirmed(copies, request['ids'], lambda file: file.unlink())
+            return {**state(), 'deleted': deleted}
         elif action != 'list':
             raise ValueError('Архив ext4 восстанавливается из среды восстановления.')
         return state()
