@@ -353,7 +353,9 @@ x11.XCloseDisplay(display)
 
 
 def eclipse_launcher():
-    directory = exam_software.eclipse_archive_directory()
+    directory = exam_software.eclipse_directory()
+    if directory == exam_software.RPM_ECLIPSE:
+        return ['/usr/bin/eclipse-ide']
     if directory == exam_software.ECLIPSE_APP:
         return [str(directory / 'eclipse')]
     if directory is not None:
@@ -414,7 +416,7 @@ def codeblocks_project(work, env):
 
 
 def eclipse_compile(work, env):
-    directory = exam_software.eclipse_archive_directory()
+    directory = exam_software.eclipse_directory()
     if directory is not None:
         plugins = directory / 'plugins'
         candidates = sorted(plugins.glob('org.eclipse.jdt.core.compiler.batch_*.jar'))

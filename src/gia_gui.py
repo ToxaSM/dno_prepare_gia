@@ -3,7 +3,7 @@
 
 from configparser import Error as ConfigError, RawConfigParser
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from getpass import getuser
 import logging
 from logging.handlers import RotatingFileHandler
@@ -47,7 +47,7 @@ ASSETS = HERE if (HERE / 'dno-gia.png').is_file() else HERE.parent / 'assets'
 CORE = HERE / 'DNO_Prepare_GIA_2026_9.sh'
 SYSTEM_INSTALL = Path('/opt/dno-gia')
 APP_NAME = 'Подготовка ПК к ГИА 2027'
-APP_VERSION = '1.4.5'
+APP_VERSION = '1.4.6'
 APP_AUTHOR = 'DNO IT'
 LIGHT_COLORS = {
     'bg': '#f2f5f9', 'nav': '#e9eff6', 'panel': '#ffffff', 'field': '#f6f8fb', 'border': '#d8e2ed',
@@ -131,13 +131,13 @@ ACTION_HELP = {
     'gia-configs': 'Переносит найденные настройки EGKR_MSK, GIA09_PPE_MSK, GIA11_PPE и koge в '
                    'DNO_GIA_BACKUP внутри каталога конфигурации пользователя. Для отдельного экзамена берёт '
                    'соответствующие конфигурации.',
-    'disable-updates': 'Запускает setup-gia-9 disable-updates и проверяет удаление пакетов '
+    'disable-updates': 'Запускает setup-gia disable-updates и проверяет удаление пакетов '
                        + ', '.join(setup_actions.SETTINGS['disable-updates']) + '.',
-    'disable-mos-identify': 'Запускает setup-gia-9 disable-mos-identify и проверяет удаление пакета '
+    'disable-mos-identify': 'Запускает setup-gia disable-mos-identify и проверяет удаление пакета '
                             + ', '.join(setup_actions.SETTINGS['disable-mos-identify']) + '.',
-    'disable-mos-appstore': 'Запускает setup-gia-9 disable-mos-appstore и проверяет удаление пакетов '
+    'disable-mos-appstore': 'Запускает setup-gia disable-mos-appstore и проверяет удаление пакетов '
                             + ', '.join(setup_actions.SETTINGS['disable-mos-appstore']) + '.',
-    'disable-sounds': 'Запускает setup-gia-9 disable-sounds и проверяет удаление пакета '
+    'disable-sounds': 'Запускает setup-gia disable-sounds и проверяет удаление пакета '
                       + ', '.join(setup_actions.SETTINGS['disable-sounds']) + '.',
     'network-disable': 'Сохраняет состояние сети. Применяет правила Polkit против изменения настроек, '
                        'отключает Wi-Fi, останавливает и блокирует NetworkManager. '
@@ -146,7 +146,7 @@ ACTION_HELP = {
     'station-gia11': 'Устанавливает RPM GIA11_PPE для письменного ГИА-11 и КЕГЭ через DNF.',
     'software-gia9': 'Сверяет установленные версии и ставит недостающие RPM для КОГЭ.',
     'software-gia11': 'Сверяет установленные версии и ставит недостающие RPM для КЕГЭ. '
-                      f'Если подходящего eclipse-jdt нет в репозитории, используется архив Eclipse {exam_software.ECLIPSE_RELEASE} R.',
+                      f'Если установить eclipse-ide из репозитория не удалось, используется архив Eclipse {exam_software.ECLIPSE_RELEASE} R.',
     'cryptopro': 'Сверяет SHA-256 пакетов из архива, устанавливает или восстанавливает RPM и активирует CSP '
                  'ключом из архива.',
     'shortcuts-stations': 'Добавляет на рабочий стол выбранного пользователя ярлыки установленных станций '
@@ -484,7 +484,12 @@ def run_administrative(action, payload):
     elif action == 'network-restore':
         setup_actions.restore_network()
     elif action == 'network-final':
-        setup_actions.restrict_network(user=preparation_user(json.loads(payload).get('user')))
+        request = json.loads(payload)
+        user = preparation_user(request.get('user'))
+        if request.get('until'):
+            setup_actions.timed_network(request['until'], user)
+        else:
+            setup_actions.restrict_network(user=user)
     elif action == 'sync-clock':
         return setup_actions.synchronize_time()
     elif action == 'set-clock':
@@ -978,6 +983,7 @@ def gui(target_user, backup_session=None):
             self.preparation_timer = None
             self.scanner_process = None
             self.peripherals_dialog = None
+            self.network_deadline = None
             self.pending_network = None
             self.finalizing_network = False
             self.waiting_for_internet = False
@@ -1655,13 +1661,27 @@ def gui(target_user, backup_session=None):
                 label = ttk.Label(info, text='Проверяется…', wraplength=137, style='CardMuted.TLabel')
                 label.grid(row=row, column=1, sticky='w')
                 self.network_labels[key] = label
-            self.disable_internet = ttk.Button(info, text='Отключить интернет', command=self.request_network_disable,
+            network_row = ttk.Frame(info, style='Card.TFrame')
+            network_row.grid(row=8, column=0, columnspan=2, sticky='ew', pady=2)
+            network_row.columnconfigure(0, weight=1)
+            self.disable_internet = ttk.Button(network_row, text='Отключить интернет', command=self.request_network_disable,
                                                style='NetworkOff.TButton')
-            self.disable_internet.grid(row=8, column=0, columnspan=2, sticky='ew', pady=2)
-            self.restore_internet = ttk.Button(info, text='Включить интернет', command=self.restore_network,
+            self.disable_internet.grid(row=0, column=0, sticky='ew')
+            self.restore_internet = ttk.Button(network_row, text='Включить интернет', command=self.restore_network,
                                                style='NetworkOn.TButton')
-            self.restore_internet.grid(row=8, column=0, columnspan=2, sticky='ew', pady=2)
+            self.restore_internet.grid(row=0, column=0, sticky='ew')
             self.restore_internet.grid_remove()
+            self.timer_button = ttk.Menubutton(network_row, text='▾', width=2)
+            self.timer_button.grid(row=0, column=1, padx=(4, 0), sticky='ns')
+            menu = tk.Menu(self.timer_button, tearoff=False, background=colors['panel'], foreground=colors['text'],
+                           activebackground=colors['selected'], activeforeground=colors['accent_text'])
+            menu.add_command(label='Отключить интернет', command=self.request_network_disable)
+            menu.add_command(label='Отключить до указанного времени…', command=self.request_timed_network)
+            menu.add_command(label='Включить интернет', command=self.restore_network)
+            menu.add_command(label='Отменить таймер и включить интернет', command=self.restore_network)
+            self.timer_button.configure(menu=menu)
+            self.timer_menu = menu
+            self.root.after(5000, self.watch_timer)
             self.sync_clock = ttk.Button(info, text='Синхронизировать время', command=self.choose_clock_action,
                                          style='Panel.TButton')
             self.sync_clock.grid(row=11, column=0, columnspan=2, sticky='ew', pady=2)
@@ -3219,6 +3239,10 @@ def gui(target_user, backup_session=None):
             preparing_blocked = blocked or self.pending_network or self.waiting_for_internet
             network_blocked = preparing_blocked or self.scanner_process or self.host_flags.get('network')
             self.disable_internet.configure(state='disabled' if network_blocked else 'normal')
+            self.timer_button.configure(state='disabled' if preparing_blocked or self.checking or self.scanner_process else 'normal')
+            for index, enabled in enumerate((not network_blocked, not network_blocked, self.host_flags.get('network'),
+                                             self.host_flags.get('network_until'))):
+                self.timer_menu.entryconfigure(index, state='normal' if enabled else 'disabled')
             for button in (self.start, self.preparation_menu, self.reboot):
                 button.configure(state='disabled' if preparing_blocked else 'normal')
             for button in (self.prepare_scanner, self.scanner_setup, self.scanner_refresh):
@@ -3784,7 +3808,8 @@ def gui(target_user, backup_session=None):
                            'time': {True: '✓ Синхронизировано', False: '✗ Не синхронизировано', None: 'Не подтверждено'}}
                 text = phrases[key][outcome] if key in self.check_results or not self.checking else 'Проверяется…'
                 if key == 'internet' and self.host_flags.get('network'):
-                    text += '\nСеть ограничена'
+                    until = self.host_flags.get('network_until')
+                    text = f'Включение сети\n{until}' if until else 'Сеть ограничена'
                 elif key == 'internet' and self.waiting_for_internet:
                     text = 'Ожидание интернета…'
                 label.configure(text=text, style=styles[outcome], wraplength=0 if key == 'time' and outcome is True else 137)
@@ -4141,7 +4166,7 @@ def gui(target_user, backup_session=None):
             if autologin_user:
                 prompt += f'\n\nАвтоматический вход в KDE Plasma будет настроен для {autologin_user}.'
             if 'disable-mos-appstore' in selected:
-                prompt += '\n\nКоманда setup-gia-9 удалит пакет магазина приложений МОС.'
+                prompt += '\n\nКоманда setup-gia удалит пакет магазина приложений МОС.'
             equipment = [name for key, name in (('printer', 'принтер'), ('scanner', 'сканер'))
                          if answers.get(key) is not False]
             if full and equipment:
@@ -4549,6 +4574,7 @@ def gui(target_user, backup_session=None):
             if self.peripherals_dialog and self.peripherals_dialog.winfo_exists():
                 self.peripherals_dialog.destroy()
             self.save_full_answers(network=True)
+            self.network_deadline = None
             self.finalizing_network = True
             self.status.set('Проверка готовности перед отключением сети…')
             self.show_pending_network_progress()
@@ -4562,12 +4588,45 @@ def gui(target_user, backup_session=None):
             task = 'Проверка готовности' if self.finalizing_network else 'Ожидается заключительный шаг'
             self.current_task.set(task)
 
-        def request_network_disable(self):
+        def watch_timer(self):
+            if self.closing.is_set():
+                return
+            if (self.host_flags.get('network_until') and not self.busy and not self.checking
+                    and not self.waiting_for_internet and not self.finalizing_network
+                    and not setup_actions.NETWORK_TIMER.exists()):
+                self.host_flags.update(network=False, network_until=None)
+                self.waiting_for_internet = True
+                self.update_readiness_labels()
+                self.update_buttons()
+                self.probe_restored_internet()
+            self.root.after(5000, self.watch_timer)
+
+        def request_timed_network(self):
+            fmt = setup_actions.TIMER_FORMAT
+            value = simpledialog.askstring('Автоматическое включение сети',
+                'Когда включить интернет? ДД.ММ.ГГГГ ЧЧ:ММ (время этого ПК)',
+                initialvalue=(datetime.now() + timedelta(hours=1)).strftime(fmt), parent=self.root)
+            if value is None:
+                return
+            try:
+                target = datetime.strptime(value.strip(), fmt)
+                if target < datetime.now() + timedelta(minutes=1):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror('Таймер', 'Укажите дату и время минимум на минуту вперёд.', parent=self.root)
+                return
+            self.request_network_disable(target.strftime(fmt))
+
+        def request_network_disable(self, until=None):
             if not self.disable_internet.instate(['!disabled']):
                 return
-            if not messagebox.askokcancel('Отключить интернет', 'Будут отключены Wi-Fi и проводная сеть. Продолжить?',
+            question = 'Будут отключены Wi-Fi и проводная сеть.'
+            if until:
+                question += f' Сеть включится {until}. Команда МОС включит все радиомодули.'
+            if not messagebox.askokcancel('Отключить интернет', question + ' Продолжить?',
                                           parent=self.root):
                 return
+            self.network_deadline = until
             self.finalizing_network = True
             self.status.set('Проверка готовности перед отключением сети…')
             self.update_buttons()
@@ -4578,12 +4637,14 @@ def gui(target_user, backup_session=None):
             self.pending_network = None
             self.finalizing_network = False
             self.applying_network = True
-            payload = json.dumps({'user': preparation[3] if preparation else target_user})
+            until = None if preparation else self.network_deadline
+            self.network_deadline = None
+            payload = json.dumps({'user': preparation[3] if preparation else target_user, 'until': until})
 
             def done(network_code):
                 self.applying_network = False
                 if network_code == 0:
-                    self.host_flags['network'] = True
+                    self.host_flags.update(network=True, network_until=until)
                     self.check_results['internet'] = None, 'После ограничения сети доступ не проверялся.'
                     self.update_readiness_labels()
                 if preparation:
@@ -4653,7 +4714,9 @@ def gui(target_user, backup_session=None):
         def restore_network(self):
             if self.busy or self.checking or self.waiting_for_internet or self.finalizing_network or self.testing_environments:
                 return
-            if not messagebox.askokcancel('Включить интернет', 'Восстановить настройки сети, сохранённые перед её отключением?',
+            question = ('Отменить таймер и включить сеть сейчас?' if self.host_flags.get('network_until')
+                        else 'Восстановить настройки сети, сохранённые перед её отключением?')
+            if not messagebox.askokcancel('Включить интернет', question,
                                           parent=self.root):
                 return
             self.waiting_for_internet = True
@@ -4672,7 +4735,7 @@ def gui(target_user, backup_session=None):
                     self.update_readiness_labels()
                     self.action_done('Восстановление сети', code, refresh_checks=False)
                     return
-                self.host_flags['network'] = False
+                self.host_flags.update(network=False, network_until=None)
                 self.check_results['internet'] = None, 'Ожидание интернета…'
                 self.status.set('Настройки сети восстановлены. Ожидание интернета…')
                 self.update_readiness_labels()

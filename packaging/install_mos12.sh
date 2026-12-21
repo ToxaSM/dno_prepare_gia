@@ -43,7 +43,11 @@ if ! command -v pkexec >/dev/null 2>&1; then
     echo 'Для административных действий установленного приложения требуется pkexec.' >&2
     exit 1
 fi
-required_packages=(setup-gia-9 mos-scanner-prepare)
+setup_package=setup-gia
+if ! rpm -q --quiet setup-gia && { rpm -q --quiet setup-gia-9 || ! dnf -q list --available setup-gia >/dev/null 2>&1; }; then
+    setup_package=setup-gia-9
+fi
+required_packages=("$setup_package" mos-scanner-prepare)
 missing_packages=()
 for package in "${required_packages[@]}"; do
     if ! rpm -q --quiet "$package"; then

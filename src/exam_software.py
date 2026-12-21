@@ -4,6 +4,7 @@ from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass
 from functools import cmp_to_key
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -29,6 +30,7 @@ ECLIPSE_DESKTOP_URLS = (
 )
 ECLIPSE_SHA512 = ('7e30aeaf1227068d00deabe45f397a9cb82a251f77c4df760e471f0811b9de4d5b5fc'
                   'dfbe2ab750f0c9db68d3de763e32ae739ef4dc03617f7892f2accd3f344')
+RPM_ECLIPSE = Path('/opt/eclipse-ide')
 ECLIPSE_APP = Path(f'/opt/eclipse-java-{ECLIPSE_RELEASE}')
 LEGACY_ECLIPSE_APP = Path('/opt/eclipse-java-2020-09')
 LEGACY_ECLIPSE_SHA512 = ('38b063a4df5a0ae6d22f82fb1c64281e462ef8b4de6e4cc970d47e89575c447376550e'
@@ -84,7 +86,7 @@ KEGE = (
     Requirement('vscode-exam-extensions', '1.0.0-14'),
     Requirement('dotnet-sdk-10.0', title='.NET SDK 10'),
     Requirement('java-11-openjdk-devel', '11.0.8', 'Java JDK 11'),
-    Requirement('eclipse-jdt', '4.17', 'Eclipse IDE for Java Developers'),
+    Requirement('eclipse-ide', '2026.06', 'Eclipse IDE for Java Developers'),
 )
 KOGE = (Requirement('basic256', '2.0.0.11', 'BASIC-256', exact=True),)
 
@@ -137,6 +139,13 @@ def system_packages(needs, arch):
 
 def eclipse_bundled_java(directory):
     return next((path for path in directory.glob('plugins/org.eclipse.justj.*/jre/bin/java') if path.is_file()), None)
+
+
+def eclipse_directory():
+    if (os.access('/usr/bin/eclipse-ide', os.X_OK) and os.access(RPM_ECLIPSE / 'eclipse', os.X_OK) and eclipse_bundled_java(RPM_ECLIPSE)
+            and next((RPM_ECLIPSE / 'plugins').glob('org.eclipse.jdt.core.compiler.batch_*.jar'), None)):
+        return RPM_ECLIPSE
+    return eclipse_archive_directory()
 
 
 def eclipse_archive_directory():
@@ -336,10 +345,13 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
     browser = None
     missing = []
     use_eclipse_archive = False
+    eclipse_package = None
     archive_mc = None
     for req in needs:
         current = installed.get(req.name, [])
         selected = next((pkg for pkg in current if compatible(pkg, req, compare)), None)
+        if selected and req.name == 'eclipse-ide' and eclipse_directory() != RPM_ECLIPSE:
+            selected = None
         if selected:
             print(f'✓ {req.title or req.name}: {selected.version}-{selected.release} уже установлен.', flush=True)
             continue
@@ -347,7 +359,9 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
         newer_installed = req.exact and any(compare(('0', pkg.version, ''), ('0', req.version, '')) > 0 for pkg in current)
         if options and not newer_installed:
             options.sort(key=cmp_to_key(lambda left, right: compare(left.label(), right.label())))
-            if req.name == YANDEX_BROWSER:
+            if req.name == 'eclipse-ide':
+                eclipse_package = options[-1]
+            elif req.name == YANDEX_BROWSER:
                 browser = req, options[-1]
             else:
                 to_install.append((req, options[-1]))
@@ -356,7 +370,7 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
             archive_mc = req
             observed = ', '.join(sorted({pkg.version for pkg in current})) or 'пакет отсутствует'
             print(f'+ Midnight Commander 4.8.30 из архива ROSA. Сейчас: {observed}.', flush=True)
-        elif req.name == 'eclipse-jdt' and arch == 'x86_64':
+        elif req.name == 'eclipse-ide' and arch == 'x86_64':
             use_eclipse_archive = True
             directory = eclipse_archive_directory()
             status = f'уже установлен в {directory}' if directory else f'{ECLIPSE_RELEASE} R из архива (SHA-512)'
@@ -401,6 +415,14 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 missing.append(archive_mc.title_with_version())
                 print(f'⚠ Midnight Commander: {error}', flush=True)
+        if eclipse_package:
+            try:
+                install_packages([eclipse_package])
+                if eclipse_directory() != RPM_ECLIPSE:
+                    raise RuntimeError('Не найдены Eclipse, встроенная Java или компилятор JDT.')
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f'⚠ Eclipse из репозитория: {error}. Проверяем архив.', flush=True)
+                use_eclipse_archive = True
         if use_eclipse_archive:
             try:
                 if not eclipse_archive_installed():

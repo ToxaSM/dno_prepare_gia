@@ -195,9 +195,16 @@ def system_paths(action):
     return SYSTEM_FILES.get(action, ())
 
 
+def network_record():
+    state = file_state(setup_actions.NETWORK_STATE)
+    if state is None and setup_actions.NETWORK_TIMER.exists():
+        return {'timer': file_state(setup_actions.NETWORK_TIMER)}
+    return state
+
+
 def capture(action, user, config=None):
     if action == 'network-disable':
-        return {'network': file_state(setup_actions.NETWORK_STATE)}
+        return {'network': network_record()}
     if action in PACKAGE_ACTIONS:
         return {'rpm': rpm_state()}
     result = {}
@@ -288,7 +295,7 @@ def undo_entry(entry):
     before, after = entry['before'], entry['after']
     action = entry['action']
     if 'network' in before:
-        current = file_state(setup_actions.NETWORK_STATE)
+        current = network_record()
         if current == before['network']:
             return 'Сеть уже восстановлена.'
         if current != after['network']:

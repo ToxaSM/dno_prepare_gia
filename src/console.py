@@ -41,7 +41,7 @@ def environment_versions(satisfied, installed):
     versions = {name: tuple(sorted(package.spec() for key in names for package in installed.get(key, [])))
                 for name, names in diagnostics.TEST_PACKAGES.items() if all(key in satisfied for key in names)}
     if 'Eclipse' in versions:
-        archive = exam_software.eclipse_archive_directory()
+        archive = exam_software.eclipse_directory()
         if archive is not None:
             versions['Eclipse'] += (archive.name,)
     return versions

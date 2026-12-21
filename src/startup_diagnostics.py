@@ -23,7 +23,7 @@ TEST_PACKAGES = {'GNU C/C++': ('gcc', 'gcc-c++'), 'Python 3.11': ('python3.11', 
                  'КуМир': ('kumir-all',), 'PascalABC.NET': ('pascalabcnet',), 'Code::Blocks': ('codeblocks',),
                  'Python IDLE': ('python3.11-idle',), 'PyCharm': ('pycharm-community',), 'Wing IDE': ('wing-101',),
                  'BASIC-256': ('basic256',), 'Java 11': ('java-11-openjdk-devel',), '.NET 10': ('dotnet-sdk-10.0',),
-                 'VS Code': ('vscode',), 'Расширения VS Code': ('vscode-exam-extensions',), 'Eclipse': ('eclipse-jdt',)}
+                 'VS Code': ('vscode',), 'Расширения VS Code': ('vscode-exam-extensions',), 'Eclipse': ('eclipse-ide',)}
 
 
 class ExamReadiness(NamedTuple):
@@ -154,8 +154,11 @@ def inventory():
     installed = exam_software.system_packages(needs, arch)
     satisfied = {need.name for need in needs if any(exam_software.compatible(package, need, rpm.labelCompare)
                                                    for package in installed.get(need.name, []))}
-    if exam_software.eclipse_archive_installed():
-        satisfied.add('eclipse-jdt')
+    eclipse = exam_software.eclipse_directory()
+    if eclipse is None:
+        satisfied.discard('eclipse-ide')
+    elif eclipse != exam_software.RPM_ECLIPSE:
+        satisfied.add('eclipse-ide')
     return installed, satisfied
 
 

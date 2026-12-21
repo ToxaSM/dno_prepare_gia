@@ -1,4 +1,4 @@
-"""Individual setup-gia-9 actions and their reversible network changes."""
+"""Individual setup-gia actions and their reversible network changes."""
 
 import base64
 from functools import cmp_to_key
@@ -21,11 +21,13 @@ import printers
 import startup_diagnostics as diagnostics
 
 
-SETUP = '/usr/sbin/setup-gia-9'
+SETUP_PATHS = (Path('/usr/sbin/setup-gia'), Path('/usr/sbin/setup-gia-9'))
 SETTINGS = {'disable-updates': ('rosa-update-system', 'rosa-update-system-nopass'),
             'disable-mos-identify': ('mos-identify',),
             'disable-mos-appstore': ('mos-appstore', 'mos-appstore-service'),
             'disable-sounds': ('oxygen-sounds',)}
+NETWORK_TIMER = Path('/etc/systemd/system/network-off-until-datetime.timer')
+TIMER_FORMAT = '%d.%m.%Y %H:%M'
 NETWORK_STATE = Path('/var/lib/dno-gia/network-before.json')
 TIME_OFFLINE = 4
 TIME_OFFLINE_MESSAGE = 'Интернет отключён. Синхронизация времени недоступна.'
@@ -59,8 +61,66 @@ def refind_config():
     return next(iter(paths), None)
 
 
+def timer_deadline():
+    try:
+        lines = NETWORK_TIMER.read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return None
+    for line in lines:
+        if line.strip().startswith('OnCalendar='):
+            try:
+                return datetime.strptime(line.split('=', 1)[1].strip(), '%Y-%m-%d %H:%M:%S').strftime(TIMER_FORMAT)
+            except ValueError:
+                break
+    return 'неизвестно'
+
+
+def reset_timer():
+    if any(p != NETWORK_TIMER for p in NETWORK_TIMER.parent.glob('network-off-until-*.timer')):
+        raise RuntimeError('Обнаружены другие сетевые таймеры. Проверьте setup-gia show-timers.')
+    setup('reset-timers')
+    if NETWORK_TIMER.exists() or service_state(MANAGER)['ActiveState'] != 'active':
+        raise RuntimeError('Не удалось подтвердить отмену таймера и запуск NetworkManager.')
+
+
+def timed_network(deadline, user):
+    target = datetime.strptime(deadline, TIMER_FORMAT)
+    with printers.locked():
+        if target.timestamp() < time.time() + 60:
+            raise ValueError('Укажите время минимум на одну минуту вперёд.')
+        if NETWORK_STATE.exists() or any(NETWORK_TIMER.parent.glob('network-off-until-*.timer')):
+            raise RuntimeError('Сначала восстановите сеть или отмените действующий таймер.')
+        helper = ensure_setup()
+        files = printers.checked('rpm', '-ql', helper.name).splitlines()
+        for filename in ('turn_network_on.sh', 'turn_network_off.sh'):
+            if not any(path.endswith('/' + filename) and os.access(path, os.X_OK) for path in files):
+                raise RuntimeError(f'Отсутствует исполняемый файл {filename}. Проверьте пакет {helper.name}.')
+        if not Path('/lib/systemd/system/network-off-until-datetime.service').is_file():
+            raise RuntimeError('Не найдена служба автоматического включения сети.')
+        before = network_state()
+        try:
+            setup('disable-network-for-while', target.strftime('%Y-%m-%d-%H-%M'), user=user)
+            if (timer_deadline() != target.strftime(TIMER_FORMAT)
+                    or printers.command('systemctl', 'is-active', '--quiet', NETWORK_TIMER.name).returncode
+                    or service_state(MANAGER)['ActiveState'] != 'inactive'):
+                raise RuntimeError('Не подтверждено отключение сети с действующим таймером.')
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            try:
+                if NETWORK_TIMER.exists():
+                    reset_timer()
+                else:
+                    setup('enable-network')
+            finally:
+                restore_network_state(before)
+            raise
+        print(f'Автоматическое включение сети: {deadline}', flush=True)
+
+
 def host_state():
     result = {'network': NETWORK_STATE.exists(), 'refind': any(p.is_file() and not p.is_symlink() for p in REFIND_PATHS)}
+    result['network_until'] = timer_deadline()
+    if result['network_until']:
+        result['network'] = True
     result['chrome'] = any(printers.command('rpm', '-q', package).returncode == 0 for package in CHROME_PACKAGES)
     return result
 
@@ -341,12 +401,22 @@ def install_kernel(selection):
 
 
 def ensure_setup(*, stdout=None):
-    if not Path(SETUP).is_file():
-        subprocess.run(['dnf', '-y', 'install', 'setup-gia-9'], check=True, stdin=subprocess.DEVNULL, stdout=stdout)
+    def installed():
+        return next((p for p in SETUP_PATHS if p.is_file() and os.access(p, os.X_OK)), None)
+
+    path = installed()
+    if path:
+        return path
+    for package in SETUP_PATHS:
+        subprocess.run(['dnf', '-y', 'install', package.name], stdin=subprocess.DEVNULL, stdout=stdout)
+        path = installed()
+        if path:
+            return path
+    raise RuntimeError('Не найден исполняемый файл setup-gia или setup-gia-9.')
 
 
 def setup(*actions, user=None, stdout=None):
-    args = [SETUP, *actions, '-y']
+    args = [str(ensure_setup(stdout=stdout)), *actions, '-y']
     if user:
         args += ['--user', user]
     subprocess.run(args, check=True, stdin=subprocess.DEVNULL, stdout=stdout)
@@ -354,7 +424,7 @@ def setup(*actions, user=None, stdout=None):
 
 def change_setting(action, user=None):
     if action not in SETTINGS:
-        raise ValueError('Недопустимая команда setup-gia-9.')
+        raise ValueError('Недопустимая команда setup-gia.')
     packages = SETTINGS[action]
     with printers.locked(timeout=5):
         if not any(printers.command('rpm', '-q', package).returncode == 0 for package in packages):
@@ -364,7 +434,7 @@ def change_setting(action, user=None):
         setup(action, user=user)
         remaining = [package for package in packages if printers.command('rpm', '-q', package).returncode == 0]
         if remaining:
-            raise RuntimeError('Команда setup-gia-9 не подтвердила удаление: ' + ', '.join(remaining))
+            raise RuntimeError('Команда setup-gia не подтвердила удаление: ' + ', '.join(remaining))
         print('Проверено удаление пакетов: ' + ', '.join(packages), flush=True)
 
 
@@ -468,6 +538,8 @@ def restore_network_state(before):
 
 def restrict_network(user=None):
     with printers.locked():
+        if NETWORK_TIMER.exists():
+            raise RuntimeError('Перед постоянным отключением сети отмените таймер.')
         if NETWORK_STATE.exists():
             before = json.loads(NETWORK_STATE.read_text(encoding='utf-8'))
             current = service_state(MANAGER)
@@ -488,7 +560,7 @@ def restrict_network(user=None):
             os.close(directory_fd)
         try:
             setup('restrict-network-change', 'disable-wifi', user=user)
-            package_files = printers.checked('rpm', '-ql', 'setup-gia-9').splitlines()
+            package_files = printers.checked('rpm', '-ql', ensure_setup().name).splitlines()
             expected = next((Path(name) for name in package_files if name.endswith('/restrict_network_change.rules')), None)
             current = service_state()
             if (expected is None or not RULE.is_file() or RULE.read_bytes() != expected.read_bytes()
@@ -497,7 +569,7 @@ def restrict_network(user=None):
             setup('disable-network', user=user)
             current = service_state(MANAGER)
             if not current['UnitFileState'].startswith('masked') or current['ActiveState'] != 'inactive':
-                raise RuntimeError('setup-gia-9 не остановил и не заблокировал NetworkManager.')
+                raise RuntimeError('setup-gia не остановил и не заблокировал NetworkManager.')
         except (OSError, RuntimeError, subprocess.SubprocessError):
             restore_network_state(before)
             NETWORK_STATE.unlink()
@@ -507,6 +579,10 @@ def restrict_network(user=None):
 
 def restore_network(*, quiet=False):
     with printers.locked():
+        if NETWORK_TIMER.exists():
+            reset_timer()
+            if not NETWORK_STATE.is_file():
+                return
         if not NETWORK_STATE.is_file():
             raise RuntimeError('Нет сохранённого состояния сети для восстановления.')
         before = json.loads(NETWORK_STATE.read_text(encoding='utf-8'))

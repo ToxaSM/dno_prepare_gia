@@ -12,7 +12,9 @@ URL:            https://github.com/ToxaSM/dno_prepare_gia
 ExclusiveArch:  x86_64
 AutoReqProv:    no
 Requires:       bash, python3, tkinter3, python3-rpm, polkit, dnf, openssl, tar, gzip
-Requires:       setup-gia-9, mos-scanner-prepare, x11-server-xvfb, xwininfo, xauth
+Requires:       (setup-gia or setup-gia-9)
+Recommends:     setup-gia
+Requires:       mos-scanner-prepare, x11-server-xvfb, xwininfo, xauth
 Requires:       kde-cli-tools, kde-print-manager, udisks2, util-linux
 Recommends:     bubblewrap
 

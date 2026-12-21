@@ -225,6 +225,27 @@ def write_template(user):
             staging.rename(active)
 
 
+def clear_recent_projects(staged):
+    # Only touch the private staging tree. The old home (including projects)
+    # becomes the participant backup. Never follow paths supplied by an IDE.
+    patterns = ['.config/JetBrains/PyCharm*/options/recentProjects.xml',
+                '.PyCharm*/config/options/recentProjects.xml']
+    patterns.extend(f'{folder}/{name}' for folder in ('.wing101*', '.wingpersonal*')
+                    for name in ('recent-files', 'recent-projects', 'recent-visits'))
+    count = 0
+    for pattern in patterns:
+        parents = [staged]
+        for part in Path(pattern).parts[:-1]:
+            parents = [child for parent in parents for child in parent.glob(part)
+                       if not child.is_symlink() and child.is_dir()]
+        for parent in parents:
+            path = parent / Path(pattern).name
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+                count += 1
+    return count
+
+
 def switch_home(action, user, source):
     if source.stat().st_uid != user.pw_uid or source.stat().st_gid != HOME.stat().st_gid:
         raise RuntimeError('Владелец эталона или копии не совпадает с текущей учётной записью Examen.')
@@ -235,6 +256,8 @@ def switch_home(action, user, source):
     original = ident(HOME)
     try:
         copy_home(source, staged)
+        if action == 'prepare':
+            print(f'Очищено файлов истории PyCharm и Wing: {clear_recent_projects(staged)}.', flush=True)
         current_station_paths(HOME, staged)
         btrfs_backups.write_json(folder / 'copy.json', {'date': now.isoformat(), 'original': original,
                                  'reason': 'Перед новым участником' if action == 'prepare' else 'Перед восстановлением'})

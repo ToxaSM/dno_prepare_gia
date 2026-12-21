@@ -20,7 +20,7 @@ RESET_KDE_DESKTOPS=true
 # Резервное копирование и очистка старых конфигов GIA? (true - ДА, false - НЕТ)
 BACKUP_GIA_CONFIGS=true
 
-# Выполнять настройку системы через утилиту setup-gia-9? (true - ДА, false - НЕТ)
+# Выполнять настройку системы через утилиту setup-gia? (true - ДА, false - НЕТ)
 RUN_SETUP_GIA_9=true
 
 # Настроить режимы питания для экзамена (true - ДА, false - НЕТ).
@@ -33,11 +33,13 @@ RANDOMIZE_HOSTNAME=true
 REBOOT_AFTER=false
 
 # 📦🖥️ СПИСОК ПРИЛОЖЕНИЙ (для установки пакетов и вывода ярлыков на рабочий стол)
-GIA_APPS=("GIA11_PPE" "GIA09_PPE_MSK" "koge" "setup-gia-9" "mos-scanner-prepare" "mos-usb-repair")
+GIA_HELPER=setup-gia
+if [[ ! -x /usr/sbin/setup-gia && -x /usr/sbin/setup-gia-9 ]]; then GIA_HELPER=setup-gia-9; fi
+GIA_APPS=("GIA11_PPE" "GIA09_PPE_MSK" "koge" "$GIA_HELPER" "mos-scanner-prepare" "mos-usb-repair")
 STATION_SHORTCUTS=(GIA09_PPE_MSK GIA11_PPE 'koge|Koge')
 IDE_SHORTCUTS=(codeblocks 'PascalABCNETLinux|pascalabcnet' 'idle3.11|idle3' wing-101
                'pycharm-community|jetbrains-pycharm-ce' 'vscode|code|com.visualstudio.code'
-               'dno-exam-eclipse|eclipse|org.eclipse.Java' kumir2-classic basic256)
+               'eclipse-ide|dno-exam-eclipse|eclipse|org.eclipse.Java' kumir2-classic basic256)
 EXAM_DESKTOP_SHORTCUTS=(libreoffice-writer libreoffice-calc libreoffice-impress 'mc|midnight-commander'
                         'chromium-browser|chromium|org.chromium.Chromium'
                         'firefox|mozilla-firefox|org.mozilla.firefox|firefox-esr'
@@ -222,11 +224,11 @@ apply_user_config() {
             esac
             for entry in "${apps[@]}"; do
                 case $entry in
-                    setup-gia-9|mos-scanner-prepare) continue ;;
+                    setup-gia|setup-gia-9|mos-scanner-prepare) continue ;;
                 esac
                 if [[ $phase == ides ]]; then
                     case "$exam_scope:$entry" in
-                        computer-9:vscode\|*|computer-9:dno-exam-eclipse\|*|computer-11:basic256) continue ;;
+                        computer-9:vscode\|*|computer-9:eclipse-ide\|*|computer-11:basic256) continue ;;
                     esac
                 fi
                 IFS='|' read -ra variants <<< "$entry"
@@ -386,6 +388,7 @@ declare -A STEP_FUNCTIONS=(
     [kde-desktops]=reset_kde_desktops
     [gia-configs]=backup_gia_configs
     [setup-gia-9]=configure_gia
+    [setup-gia]=configure_gia
     [battery]=configure_battery
     [power-saving]=configure_power_saving
     [machine-id]=reset_machine_identity
@@ -726,8 +729,10 @@ install_station_koge() { install_gia_packages koge; }
 install_station_gia11() { install_gia_packages GIA11_PPE; }
 
 configure_gia() {
-    echo "⚙️ Настройка системы через утилиту setup-gia-9..."
-    if command -v setup-gia-9 &> /dev/null; then
+    echo "⚙️ Настройка системы через утилиту setup-gia..."
+    local helper=/usr/sbin/setup-gia
+    [[ -x $helper ]] || helper=/usr/sbin/setup-gia-9
+    if [[ -x $helper ]]; then
         echo "   ✅ Утилита найдена. Запуск команд..."
 
         install_gia_packages GIA09_PPE_MSK koge GIA11_PPE || return
@@ -743,12 +748,12 @@ configure_gia() {
         )
 
         for CMD in "${SETUP_CMDS[@]}"; do
-            echo "   ▶️ Выполнение: setup-gia-9 $CMD -y"
-            setup-gia-9 "$CMD" -y 9>&- || warn "Ошибка при выполнении setup-gia-9 $CMD."
+            echo "   ▶️ Выполнение: $helper $CMD -y"
+            "$helper" "$CMD" -y 9>&- || warn "Ошибка при выполнении $helper $CMD."
         done
-        echo "   ✅ Настройка через setup-gia-9 завершена."
+        echo "   ✅ Настройка через setup-gia завершена."
     else
-        warn "Утилита setup-gia-9 не найдена."
+        warn "Утилита setup-gia не найдена."
     fi
 }
 
