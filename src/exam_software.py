@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 import printers
+import install_bundle
 
 
 RCOI = 'https://rcoi.mcko.ru/resources/upload/RichFilemanager/documents/2026-2027/org_metod/'
@@ -315,32 +316,132 @@ def replace_yandex_installer(package):
         raise RuntimeError(f'Транзакция DNF для Яндекс Браузера: {error}') from None
 
 
-def install_packages(packages):
-    subprocess.run(['/usr/bin/dnf', '-y', 'install', *(package.spec() for package in packages)],
-                   check=True, stdin=subprocess.DEVNULL)
+DNF = ('/usr/bin/dnf',)
+REPO_ERROR = 'Ошибка загрузки из репозитория: '
 
 
-def run(profile, apply=False, *, replace_yandex=False):
+def dnf_install(packages, *, refresh=False):
+    """Keep the live log and identify only checksum errors from this transaction."""
+    args = [*DNF, '-y', *(['--refresh'] if refresh else []), 'install', *(p.spec() for p in packages)]
+    damaged = set()
+    mismatch = False
+    with subprocess.Popen(args, env=dict(os.environ, LC_ALL='C'), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          encoding='utf-8', errors='replace') as process:
+        for line in process.stdout:
+            print(line, end='', flush=True)
+            lower = line.lower()
+            if "checksum doesn't match" in lower or 'checksum mismatch' in lower:
+                mismatch = True
+                for package in packages:
+                    if f'{package.name}-{package.version}-{package.release}' in line:
+                        damaged.add(package.name)
+    if not process.returncode:
+        return None  # Another mirror may have succeeded.
+    if not mismatch:
+        raise subprocess.CalledProcessError(process.returncode, args)
+    return damaged
+
+
+def install_packages(packages, failures=None):
+    """Retry once, then isolate bad downloads without bypassing DNF validation."""
+    if failures is None:
+        failures = set()
+    pending = [p for p in packages if p.name not in failures]
+    if pending and dnf_install(pending) is not None:
+        print('Не совпала контрольная сумма RPM. Очищаем кеш DNF и повторяем загрузку один раз.', flush=True)
+        for kind in ('packages', 'metadata'):
+            result = subprocess.run([*DNF, 'clean', kind], stdin=subprocess.DEVNULL)
+            if result.returncode:
+                print(f'⚠ Не удалось очистить кеш DNF ({kind}).', flush=True)
+        groups = [pending]
+        refresh = True
+        while groups:
+            group = groups.pop()
+            damaged = dnf_install(group, refresh=refresh)
+            refresh = False
+            if damaged is None:
+                continue
+            if not damaged and len(group) > 1:
+                # The broken RPM may be a dependency, absent from the requested list.
+                middle = len(group) // 2
+                groups.extend((group[:middle], group[middle:]))
+                continue
+            blocked = damaged or {group[0].name}
+            failures.update(blocked)
+            print(REPO_ERROR + 'не совпала контрольная сумма пакета или зависимости для '
+                  + ', '.join(sorted(blocked)) + '. Продолжаем без него.', flush=True)
+            rest = [p for p in group if p.name not in blocked]
+            if rest:
+                groups.append(rest)
+    skipped = [p.name for p in packages if p.name in failures]
+    if skipped:
+        raise RuntimeError('Пропущены из-за ошибки контрольной суммы: ' + ', '.join(skipped))
+
+
+def install_local_packages(bundle, packages, hashes):
+    try:
+        # Probe the entire group before committing. A single missing
+        # dependency must not block unrelated applications.
+        bundle.install(packages, hashes)
+    except subprocess.CalledProcessError:
+        if len(packages) == 1:
+            print(f'⚠ Не удалось установить из комплекта: {packages[0].spec()}.', flush=True)
+            return
+        middle = len(packages) // 2
+        install_local_packages(bundle, packages[:middle], hashes)
+        install_local_packages(bundle, packages[middle:], hashes)
+
+
+def run(profile, apply=False, *, replace_yandex=False, failures=None, bundle=None, offline_policy="use_verified", needs=None):
     import rpm
 
-    needs = requirements(profile)
+    needs = requirements(profile) if needs is None else needs
     with printers.locked():
-        return _run(needs, profile, apply, rpm.labelCompare, replace_yandex=replace_yandex)
+        return _run(needs, profile, apply, rpm.labelCompare, replace_yandex=replace_yandex, failures=failures,
+                    bundle=bundle, offline_policy=offline_policy)
 
 
-def _run(needs, profile, apply, compare, *, replace_yandex=False):
+def _run(needs, profile, apply, compare, *, replace_yandex=False, failures=None, bundle=None,
+         offline_policy="use_verified"):
+    if failures is None:
+        failures = set()
     arch = printers.checked('rpm', '--eval', '%{_arch}').strip()
     installed = system_packages(needs, arch)
     print(f'ПО для {PROFILES[profile]} · перечень РЦОИ 2027 года', flush=True)
     unresolved = [req for req in needs if not any(compatible(pkg, req, compare) for pkg in installed.get(req.name, []))]
     available = {}
+    local_hashes = None
+    local_packages = []
     if unresolved:
-        query = printers.command('dnf', '-q', '--refresh' if apply else '--cacheonly', 'repoquery',
-                                 f'--archlist={arch},noarch', '--qf', RPM_FORMAT,
-                                 *(req.name for req in unresolved), timeout=180)
-        if query.returncode:
+        names = {req.name for req in unresolved}
+        if bundle:
+            names.update(p.name for p in bundle.index)
+        options = ('--setopt=timeout=8', '--setopt=retries=1', '--setopt=skip_if_unavailable=False') if bundle else ()
+        try:
+            query = printers.command('dnf', '-q', '--refresh' if apply else '--cacheonly', *options, 'repoquery',
+                                     f'--archlist={arch},noarch', '--qf', RPM_FORMAT, *sorted(names), timeout=180)
+        except subprocess.TimeoutExpired:
+            if not bundle:
+                raise
+            query = None
+        if (query is None or query.returncode) and not bundle:
+            print(REPO_ERROR + 'не удалось прочитать метаданные DNF.', flush=True)
+            print(SOFTWARE_PENDING + PROFILES[profile] + ' — ' + ', '.join(r.title_with_version() for r in unresolved), flush=True)
             raise RuntimeError(query.stderr.strip() or 'Не удалось прочитать репозитории МОС12.')
-        available = package_rows(query.stdout, arch)
+        if query is not None and not query.returncode:
+            available = package_rows(query.stdout, arch)
+            if bundle:
+                try:
+                    local_hashes = install_bundle.remote_hashes({p.name for p in bundle.index})
+                except Exception as error:  # Unlike ordinary installation DNF may lack its Python bindings.
+                    print(f'Не удалось сверить SHA-256 с метаданными: {error}', flush=True)
+                    local_hashes = {}
+                for name, entries in available.items():
+                    for entry in entries:
+                        local_hashes.setdefault((name, *entry.label(), entry.arch), set())
+        elif bundle:
+            print('Автономная установка. Сверка с репозиториями недоступна.', flush=True)
     to_install = []
     browser = None
     missing = []
@@ -357,8 +458,26 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
             continue
         options = [pkg for pkg in available.get(req.name, []) if compatible(pkg, req, compare)]
         newer_installed = req.exact and any(compare(('0', pkg.version, ''), ('0', req.version, '')) > 0 for pkg in current)
+        options.sort(key=cmp_to_key(lambda left, right: compare(left.label(), right.label())))
+        local = None
+        if bundle and not newer_installed and req.name not in failures:
+            if options and local_hashes and bundle.matching(options[-1], local_hashes):
+                local = options[-1]
+            elif req.name not in available:
+                choices = [p for p in bundle.index if p.name == req.name and compatible(p, req, compare)]
+                if choices and bundle.allow_fallback(offline_policy):
+                    local = max(choices, key=cmp_to_key(lambda a, b: compare(a.label(), b.label())))
+        if local is not None:
+            if req.name == YANDEX_BROWSER and apply and yandex_installer_present():
+                if not options:
+                    missing.append(req.title_with_version())
+                    print('⚠ Для замены get-yandex-browser требуется доступ к репозиторию.', flush=True)
+                    continue
+            else:
+                local_packages.append((req, local))
+                print(f'+ {req.title or req.name}: {local.version}-{local.release} из комплекта.', flush=True)
+                continue
         if options and not newer_installed:
-            options.sort(key=cmp_to_key(lambda left, right: compare(left.label(), right.label())))
             if req.name == 'eclipse-ide':
                 eclipse_package = options[-1]
             elif req.name == YANDEX_BROWSER:
@@ -366,11 +485,11 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
             else:
                 to_install.append((req, options[-1]))
             print(f'+ {req.title or req.name}: {options[-1].version}-{options[-1].release} из репозитория.', flush=True)
-        elif req.name == 'mc' and req.version == '4.8.30' and arch == 'x86_64':
+        elif not bundle and req.name == 'mc' and req.version == '4.8.30' and arch == 'x86_64':
             archive_mc = req
             observed = ', '.join(sorted({pkg.version for pkg in current})) or 'пакет отсутствует'
             print(f'+ Midnight Commander 4.8.30 из архива ROSA. Сейчас: {observed}.', flush=True)
-        elif req.name == 'eclipse-ide' and arch == 'x86_64':
+        elif not bundle and req.name == 'eclipse-ide' and arch == 'x86_64':
             use_eclipse_archive = True
             directory = eclipse_archive_directory()
             status = f'уже установлен в {directory}' if directory else f'{ECLIPSE_RELEASE} R из архива (SHA-512)'
@@ -383,12 +502,23 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
         # A browser conflict or archive failure must not stop the rest of the profile.
         if to_install:
             try:
-                install_packages([package for _, package in to_install])
+                install_packages([package for _, package in to_install], failures)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 print(f'⚠ Не удалось установить пакеты экзаменационного ПО: {error}', flush=True)
             checked_installed = system_packages([req for req, _ in to_install], arch)
             for req, _ in to_install:
                 if not any(compatible(pkg, req, compare) for pkg in checked_installed.get(req.name, [])):
+                    missing.append(req.title_with_version())
+        if local_packages:
+            try:
+                install_local_packages(bundle, [package for _, package in local_packages], local_hashes)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f'⚠ Установка из комплекта: {error}', flush=True)
+            checked = system_packages([req for req, _ in local_packages], arch)
+            for req, _ in local_packages:
+                if not any(compatible(pkg, req, compare) for pkg in checked.get(req.name, [])):
+                    missing.append(req.title_with_version())
+                elif req.name == 'eclipse-ide' and eclipse_directory() != RPM_ECLIPSE:
                     missing.append(req.title_with_version())
         if browser:
             req, package = browser
@@ -398,7 +528,7 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
                         raise RuntimeError(f'Пакет {YANDEX_INSTALLER} требует подтверждения замены. Установка браузера пропущена.')
                     replace_yandex_installer(package)
                 else:
-                    install_packages([package])
+                    install_packages([package], failures)
                 if not system_packages([req], arch).get(req.name):
                     raise RuntimeError('RPM не подтвердил установку браузера.')
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -417,12 +547,15 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
                 print(f'⚠ Midnight Commander: {error}', flush=True)
         if eclipse_package:
             try:
-                install_packages([eclipse_package])
+                install_packages([eclipse_package], failures)
                 if eclipse_directory() != RPM_ECLIPSE:
                     raise RuntimeError('Не найдены Eclipse, встроенная Java или компилятор JDT.')
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 print(f'⚠ Eclipse из репозитория: {error}. Проверяем архив.', flush=True)
-                use_eclipse_archive = True
+                if bundle:
+                    missing.append('Eclipse IDE')
+                else:
+                    use_eclipse_archive = True
         if use_eclipse_archive:
             try:
                 if not eclipse_archive_installed():
@@ -431,13 +564,13 @@ def _run(needs, profile, apply, compare, *, replace_yandex=False):
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 missing.append('Eclipse IDE')
                 print(f'⚠ Eclipse IDE: {error}', flush=True)
-        if profile != 'koge':
+        if any(req.name == 'vscode-exam-extensions' for req in needs):
             listing = printers.command('rpm', '-ql', 'vscode-exam-extensions').stdout.splitlines()
             for extension in EXTENSIONS:
                 if not any('/' + extension + '-' in path and path.endswith('/package.json') and Path(path).is_file() for path in listing):
                     missing.append(extension + ' из vscode-exam-extensions')
     if missing:
-        print(SOFTWARE_PENDING + ', '.join(dict.fromkeys(missing)), flush=True)
+        print(SOFTWARE_PENDING + PROFILES[profile] + ' — ' + ', '.join(dict.fromkeys(missing)), flush=True)
         return 2
     print('Проверка комплекта завершена.' if apply else 'План установки сформирован.', flush=True)
     return 0

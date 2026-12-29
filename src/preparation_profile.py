@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import cryptopro_license
+import install_bundle
 import setup_actions
 
 
@@ -42,6 +43,7 @@ class Profile:
     manual_system_backup: bool = None
     manual_answers: dict = field(default_factory=dict)
     manual_autologin_user: str = None
+    packages: dict = field(default_factory=dict)
 
 
 class HTTPSRedirect(HTTPRedirectHandler):
@@ -110,12 +112,14 @@ def read(source):
     return Profile(tuple(dict.fromkeys(actions)), answers, password, mode=mode,
                    crypto_installer_url=installer, autologin_user=autologin, exam_scope=scope,
                    manual_system_backup=manual_system_backup, manual_answers=manual_answers,
-                   manual_autologin_user=manual_autologin)
+                   manual_autologin_user=manual_autologin, packages=install_bundle.profile_options(value.get("packages", {})))
 
 
 def write(path, profile):
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {'version': 1, 'actions': list(profile.actions)}
+    if profile.packages:
+        data['packages'] = install_bundle.profile_options(profile.packages)
     if profile.mode:
         data['mode'] = profile.mode
     if profile.exam_scope:

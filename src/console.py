@@ -10,6 +10,7 @@ import sys
 
 import cryptopro_license
 import exam_software
+import install_bundle
 import ide_checks
 import preparation_profile
 import printers
@@ -211,6 +212,13 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
                 return 0
     if not selected:
         raise ValueError('В профиле нет действий для ручной подготовки.')
+    uses_packages = bool(set(selected) & (set(install_bundle.STATIONS) | {'software-gia9', 'software-gia11', 'cryptopro'}))
+    explicit_bundle = getattr(args, 'offline_bundle', None)
+    if explicit_bundle and not uses_packages:
+        raise ValueError('Для комплекта выберите установку станций, КриптоПро или экзаменационного ПО.')
+    bundle = (Path(explicit_bundle).resolve() if explicit_bundle else install_bundle.discover(source, profile.packages)) if uses_packages else None
+    if profile.packages.get('archive') and uses_packages and bundle is None:
+        print('Комплект из профиля не найден. Используется обычная установка из репозиториев.', flush=True)
     user = setup_actions.EXAM_USER if 'exam-user' in selected else choose_user(args.user)
     if 'exam-user' not in selected and not user:
         try:
@@ -222,6 +230,10 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
     defer_network = 'network-disable' in selected
     request = {'steps': selected, 'user': user, 'defer_network': defer_network, 'console': True,
                'full_preparation': full}
+    embedded_crypto = False
+    if bundle is not None:
+        embedded_crypto = bool(install_bundle.inspect(bundle).get('cryptopro_sha256'))
+        request.update(offline_bundle=str(bundle), offline_policy=profile.packages.get('offline_policy', 'use_verified'))
     if 'software-gia11' in selected:
         replace_yandex = answers.get('replace_yandex', full)
         if not full and 'replace_yandex' not in answers and sys.stdin.isatty():
@@ -254,9 +266,11 @@ def prepare(args, run_preparation, action_names, conditional, choose_user, *, sc
         request['exam_scope'] = scope_id
     if profile.password_hash and 'exam-user' in selected:
         request['examen_password_hash'] = profile.password_hash
+    if embedded_crypto and 'cryptopro' in selected:
+        print('Установщик КриптоПро найден в комплекте.', flush=True)
     if profile.crypto_installer_url and 'cryptopro' in selected:
         request['cryptopro_installer_url'] = profile.crypto_installer_url
-    elif 'cryptopro' in selected:
+    elif 'cryptopro' in selected and not embedded_crypto:
         needs_installer = True
         if full:
             installed = cryptopro_license.bundle_health()

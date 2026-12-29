@@ -264,6 +264,18 @@ def install_bundle(report, *, path=None, url=None):
     return 0
 
 
+def install_preferred(report, path, url, install_remote):
+    try:
+        status = install_bundle(report, path=path)
+        if status == 0:
+            return status
+        detail = f'код {status}'
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        detail = str(error)
+    print(f'Установка КриптоПро из комплекта не завершена. {detail} Используется ссылка из профиля.', flush=True)
+    return install_remote(report, path=None, url=url)
+
+
 def installed():
     return TOOL.is_file() and os.access(TOOL, os.X_OK)
 

@@ -16,7 +16,7 @@ Requires:       (setup-gia or setup-gia-9)
 Recommends:     setup-gia
 Requires:       mos-scanner-prepare, x11-server-xvfb, xwininfo, xauth
 Requires:       kde-cli-tools, kde-print-manager, udisks2, util-linux
-Recommends:     bubblewrap
+Recommends:     bubblewrap, createrepo_c, dnf-plugins-core
 
 %description
 Desktop application to prepare examination workstations, check programming

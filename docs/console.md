@@ -59,3 +59,13 @@ sudo dno-gia --undo-profile ./dno_prepare_gia_undo.json
 | `dno-gia check-ides` | Запускает тесты установленных сред и сохраняет результаты для интерфейса. Код 0 означает успех, код 1 означает ошибку теста, код 2 означает, что тесты требуют дополнительной проверки или подходящие среды отсутствуют. |
 
 Описание алгоритма и исходники тестов доступны в разделе [«Тестовые программы»](ide-test-programs.md).
+
+## Комплект RPM
+
+```bash
+dno-gia --build-bundle all --include-stations --output ./dno-gia-offline.tar.gz
+sudo dno-gia -full -comp -11 ./dno_prepare_gia_full.json --offline-bundle ./dno-gia-offline.tar.gz
+sudo dno-gia -manual ./dno_prepare_gia_manual.json --offline-bundle ./dno-gia-offline.tar.gz
+```
+
+Если аргумент отсутствует, программа ищет комплект рядом с локальным JSON. Путь из `--offline-bundle` имеет приоритет. При политике `ask` и запуске без терминала неподтверждённые пакеты пропускаются.
