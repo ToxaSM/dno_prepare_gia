@@ -18,6 +18,10 @@
 
 ## Профили JSON
 
+![Экспорт JSON-профиля в графическом интерфейсе](screenshots/profiles.png)
+
+Для запуска из консоли можно использовать профиль, сохранённый в графическом интерфейсе.
+
 ```bash
 sudo dno-gia -full ./dno_prepare_gia_full.json -print -9
 sudo dno-gia -f 'https://school.example/dno_prepare_gia_full.json' -comp
